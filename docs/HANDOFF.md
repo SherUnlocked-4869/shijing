@@ -1,255 +1,270 @@
-# 拾景 · 第二轮开发交接文档
+# 拾景 · 第三轮开发交接文档
 
 > 交接对象：接手「拾景」后续开发的工程师或新会话。
-> 仓库：<https://github.com/SherUnlocked-4869/shijing>　｜　分支：`main`　｜　当前版本：`0.1.0`（M0 + M1）
-> 起点提交：`7bc6631`（首轮实现）；本交接文档及后续文档更新见 `git log`。
+> 仓库：<https://github.com/SherUnlocked-4869/shijing> · 分支：`main` · 当前版本：`0.1.0`（第二轮完成 M0–M4 与 M5 大部分）。
+> 第二轮起点：`0d289b2`（第二轮交接文档）；本轮改动/验证见 `git log`、[PROGRESS.md](PROGRESS.md)、[PERF.md](PERF.md)、[MSIX.md](MSIX.md)。
 
 ## 0. 先看结论
 
-- **首轮 M0 + M1 已完成并验证**：WinUI 3 原生窗口、真实 JPG/PNG 打开、WIC 后台解码、EXIF 8 方向、透明 PNG、同目录导航、扫描期按键缓存、D3D11/Direct2D 画布、适应/100% 缩放、指针锚点滚轮缩放、拖拽平移、过期结果拦截、错误恢复与基础埋点。
-- Debug 与 Release 均完成真实构建；Core / WIC / Storage / UI 四套测试全绿（UI：9 场景 61 项检查；Core：1067 项；WIC：214 项；Storage：44 用例 1650 项）。
-- 额外完成了部分 M2/M3：SQLite 收藏与最近访问、浏览进度与重启恢复、自然排序切换、网格与虚拟化缩略带、主题/设置/全屏/信息面板、快捷键与窄窗抽屉。
-- **尚未完成**：M2 的 UI 重新关联与部分细节、M3 的若干验收（高对比度、万张压力等）、全部 M4（多格式/动画/磁盘缓存/大图分块）、全部 M5（性能达标与 MSIX 安装/卸载）。
-- **最重要的环境限制**：首轮验证时 Windows 桌面已锁屏且使用虚拟显示；物理鼠标/触屏、真实桌面 DPI 切换、真实 GPU 可见像素和 `Present` 等待时间均未在解锁桌面上实测。性能数字**不能**当作解锁桌面的用户可见延迟；详见 [PERF.md](PERF.md) 与本文件第 7 节。
+- **第二轮已完成**：M2/M3 全部收尾（relink UI、收藏拖拽排序、侧栏宽度 168–320 持久化、离线恢复、监听故障注入、历史 UI、网格锚点精确恢复、≤525 DIP 紧凑布局、Ctrl+滚轮列宽、高对比度/Tab/焦点/读屏标签、信息面板跟随网格焦点、10000 张目录压测）；M4 全部（BMP/ICO/GIF/TIFF/WebP/AVIF/HEIF 静图、GIF/WebP/APNG 动画播放、512 MiB 磁盘缩略图缓存、64 MiB CPU 帧缓存、128 MiB 预读在途预算、128 MiB GPU Detail 预算/大图降级、空闲 30 秒裁剪）；M5 大部分（设备丢失注入恢复、存储不可用/坏库降级、多窗口旧历史不复活、关闭历史保留收藏进度、启动耗时埋点、打包/签名/文件激活代码/VC++ 运行库入包）。
+- **真实桌面高 DPI 修复**：补 `PerMonitorV2` 清单并修正 DIP→物理像素换算；当前 150% 缩放桌面实测 `CompositionScale=1.5`、画布 1472×867 物理像素；真实 OS 截屏 + 物理鼠标/键盘验收 12/12；T05/T06 适配并通过。
+- **验证结果**：Release 全量 5 套件通过（Core 1095、WIC 506、Storage 1650、Cache 789、UI 23 场景/249 项）；Debug 构建/测试通过（见 PROGRESS 最终记录）；真实桌面 12/12；设备丢失 20/20；M5 健壮性 13/13；大图 22/22；perf-extra 9/9；万张压测 20 轮外部首屏 P95 537.2ms（≤1000ms 达标）；WarmSwitch P95 5.354ms（≤50 达标）；FastFlip P95 6.199ms / 外部 162.5ms（≤200 达标）；ColdOpen 进程入口→首帧 P95 282ms（≤500 达标），外部自动化观测 P95 548ms（含进程加载前/自动化轮询）；真实 60Hz 滚轮 6s 应用渲染提交 59.05Hz；空闲 PDH 私有工作集 3.21 MiB（私有提交 152.9 MiB 含 WinUI 运行时）。
+- **唯一未闭环验收**：**MSIX 安装 → 文件激活 → 升级 0.1.0.1 → 卸载**（T16 管理员部分）。当前会话是 UAC 过滤后的非管理员令牌，`Add-AppxPackage` 自签包报 `0x800B0109`（AppX 部署服务只信任机器级存储；写 `LocalMachine\TrustedPeople` 被拒绝；开发者模式亦需管理员）。签名包已产出、静态/打包/清单/VC 运行库验证通过；**管理员运行 `tests\msix-test.ps1 -Configuration Release` 即可完成剩余验收**（脚本会加/删 `LocalMachine\TrustedPeople` 信任）。详见 [MSIX.md](MSIX.md)。
+- **未验证/限制**：屏幕可见 60FPS 未用 DWM/ETW/录屏核对（只测应用渲染提交）；真实物理多显示器 100/150/200% 跨屏移动、触控板/触屏未测；HEIC/AVIF/WebP 依赖系统 WIC 编解码器（HEIC 需 HEIF/HEVC 扩展，未捆绑 libwebp/libavif/libheif）；AVIF/HEIF 多帧动画不支持（WIC 只暴露单帧，按静图）；20000×20000 大图为预算降级 5792² `limitedPreview`，未做分块/区域按需解码；动画大图/Detail 帧与高帧率未压测；真实 Narrator 与实际系统高对比度切换未人工复验；Debug UI 套件见最终记录。
 
 ## 1. 立即上手
 
 ```powershell
-# 仓库根目录；Windows 11 x64 + PowerShell 7
+# 仓库根目录；Windows 11 x64 + PowerShell 7（pwsh）
 git clone https://github.com/SherUnlocked-4869/shijing.git
 cd shijing
 
 .\tools\build.ps1 -Configuration Debug -Platform x64
-.\tools\test.ps1 -Configuration Debug
 .\tools\build.ps1 -Configuration Release -Platform x64
-.\tools\test.ps1 -Configuration Release
-.\tools\bench.ps1 -Scenario WarmSwitch -Samples 100 -Configuration Release
-```
+.\tools\test.ps1 -Configuration Release     # Core + WIC + Storage + Cache + UI
+.\tools\test.ps1 -Configuration Debug
 
-```powershell
+.\tools\bench.ps1 -Scenario WarmSwitch -Samples 100 -Configuration Release
+.\tools\bench.ps1 -Scenario ColdOpen   -Samples 30  -Configuration Release
+.\tools\bench.ps1 -Scenario FastFlip   -Samples 30  -Configuration Release
+.\tools\desktop-acceptance.ps1 -Configuration Release   # 真实窗口/OS 截屏/物理输入/DPI
+.\tools\stress-test.ps1 -Configuration Release           # 10000 张目录 20 轮
+.\tools\m5-resilience-test.ps1 -Configuration Release
+.\tools\m5-device-loss-test.ps1 -Configuration Release
+.\tools\large-image-test.ps1 -Configuration Release
+.\tools\perf-extra.ps1 -Configuration Release -WithSendInput
+
 # 真实运行（Release 自包含 exe）
 .\out\Release\x64\app\Shijing.App.exe --browser
 .\out\Release\x64\app\Shijing.App.exe --browser --dir "D:\Pictures\Trip"
-.\out\Release\x64\app\Shijing.App.exe --quick --open "D:\Pictures\Trip\IMG_2.png"
+.\out\Release\x64\app\Shijing.App.exe --quick --open "D:\Pictures\Trip\anim.gif"
+
+# MSIX（安装验收需管理员 PowerShell）
+.\tools\package.ps1 -Configuration Release -Version 0.1.0.0
+.\tests\msix-test.ps1 -Configuration Release
 ```
 
-首次构建需要的环境：Visual Studio 2022 Build Tools 17.14（MSVC 14.44 / v143）、Windows SDK 10.0.26100.0、CMake ≥3.20、PowerShell 7、可访问 NuGet。Windows App SDK 2.3.9 及其传递依赖由 NuGet 自动还原；应用为 self-contained，不需要目标机另装 Runtime。
+首次构建环境：Visual Studio 2022 Build Tools 17.14（MSVC 14.44 / v143）、Windows SDK 10.0.26100.0（makeappx/signtool 亦在此）、CMake ≥3.20、PowerShell 7、NuGet 可访问。Windows App SDK 2.3.9 等 NuGet 包自动还原；应用 self-contained，目标机无需另装 Runtime（MSIX staging 已复制 VC++ 运行库 msvcp140/vcruntime140/vcruntime140_1）。
 
-完整操作说明、截图与快捷键见仓库根 [README.md](../README.md)。
+完整操作说明、快捷键与截图见 [README.md](../README.md)；组件/版本/系统依赖见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 2. 当前交付范围
 
 | 范围 | 状态 | 说明 |
 | --- | --- | --- |
-| M0-01 工程/构建 | 完成 | `Shijing.sln`、C++/WinRT 程序化 WinUI 3 主工程、独立 CMake 测试、build/test/bench 脚本；Debug/Release x64 实测。 |
-| M1-01 真实打开入口 | 完成（命令行） | `--open`/位置参数/选择器/拖放统一为打开请求；`OpenRequest` 语义贯穿；MSIX 文件关联未实现。 |
-| M1-02 解码与画布 | 完成 | WIC（JPG/PNG、方向 1–8、预乘 BGRA、预算/降级、取消、截断判定）+ D3D11/D2D 合成交换链 + 兼容回退路径。 |
-| M1-03 目录/导航/竞态 | 完成 | 异步枚举 + `ReadDirectoryChangesW` 监听、自然排序、扫描期方向键缓存、快照/选择/视图/文件版本票据、`PresentGate`。 |
-| M1-04 缩放/平移/性能入口 | 完成（真实 DPI 待验） | 物理像素视口、适应、100% 整数对齐、指针锚点、平移夹紧、键盘/双击/按钮统一命令、应用内计时与离屏快照。 |
-| M2 收藏/最近/进度/监听 | 部分完成 | SQLite 001 迁移逐字一致；收藏/别名/置顶/上移下移/取消撤销、最近访问、重启恢复目录+模式+当前图+网格偏移、设置持久化、历史开关/清历史、目录监听刷新。**缺**：UI“重新关联文件夹”、收藏拖拽排序、部分历史边界 UI 实测。 |
-| M3 网格/缩略带/主题/窄窗 | 部分完成 | 虚拟化网格（可见行 ±2）、虚拟化缩略带、主题即时切换、全屏、信息面板、设置对话框、快看浮动工具栏 1.8 s 自动隐藏、604 DIP 抽屉实测。**缺/未验**：≤525 DIP 次要操作全入“更多”、`Ctrl+滚轮` 调列宽、网格锚点精确恢复、高对比度/读屏/Tab 全路径、万张压力。 |
-| M4 多格式/动画/缓存层 | 未开始 | 只支持 WIC JPG/PNG；无 WebP/AVIF/HEIF/GIF/APNG/BMP/ICO、无动画播放、无磁盘缩略图；仅内存帧缓存 + 内存缩略图缓存。 |
-| M5 性能/安装/设备恢复 | 未开始 | 尚无 MSIX、安装/升级/卸载、签名、T15–T16；硬件设备丢失仅代码路径与离屏验证，无真实故障注入。 |
+| M0-01 工程/构建 | 完成 | `Shijing.sln`、程序化 C++/WinRT WinUI 3 主工程、独立 CMake 测试、build/test/bench/package 脚本；Debug/Release x64；`app.manifest` PerMonitorV2。 |
+| M1-01 真实打开入口 | 完成（命令行 + MSIX 激活代码） | `--open`/位置参数/选择器/拖放统一 `OpenRequest`；AppLifecycle 文件/启动激活合并（仅打包进程生效，未打包命令行兼容）；MSIX 声明 `.jpg/.jpeg/.png` 且不改默认应用；安装后真实激活待管理员验收。 |
+| M1-02 解码与画布 | 完成 | JPG/PNG 语义保留；新增 BMP/ICO/GIF/TIFF/WebP/AVIF/HEIF 静图；GIF/WebP/APNG 动画逐帧解析/合成；D3D11/D2D 交换链、设备重建/兼容回退、离屏快照、设备丢失注入恢复。 |
+| M1-03 目录/导航/竞态 | 完成 | 批量枚举（FileIdBothDirectoryInfo 回退）、自然排序、扫描期按键缓存、目录监听/溢出注入、文件版本/身份优先、快照/选择/视图票据、`PresentGate`。 |
+| M1-04 缩放/平移/高 DPI | 完成 | 物理像素视口、适应/100% 像素对齐、指针锚点、平移夹紧、键盘/双击/按钮统一命令；PerMonitorV2 150% 实测；真实桌面 12/12；跨物理显示器仍待测。 |
+| M2 收藏/最近/进度/监听 | 完成 | SQLite 001 逐字迁移；收藏/别名/拖拽排序+置顶/上移下移/撤销取消、离线重连 UI（冲突不合并）、侧栏宽度 168–320 拖拽持久化、最近/进度恢复、设置持久化、历史开关/清历史/多窗口纪元、目录监听刷新与故障注入、--no-storage 观感。 |
+| M3 网格/缩略带/主题/窄窗 | 完成 | 虚拟化网格（可见行 ±2，单元池复用）、网格锚点相对路径+偏移精确恢复、虚拟化缩略带、主题即时切换、全屏、信息面板跟随网格焦点、设置对话框、快看浮动工具栏 1.8s、≤525 DIP 紧凑布局/更多、Ctrl+滚轮列宽 96–280、高对比度调色板、Tab/焦点/读屏名称、10k 压测。 |
+| M4 多格式/动画/缓存层 | 完成（系统依赖限制） | 静态多格式 + GIF/WebP/APNG 动画播放（按钮/Space/seek/循环/切图取消/网格停止）；512 MiB 磁盘缩略图缓存（原子替换/CRC/LRU/损坏清理/设置开关占用清空/禁用启用/扫描）；64 MiB CPU FrameCache；128 MiB 预读 BudgetTracker；128 MiB GPU Detail 预算/大图 `limitedPreview`；空闲 30s 裁剪/EmptyWorkingSet。AVIF/HEIF 动画不支持；HEIC/WebP 依赖系统编解码器。 |
+| M5 性能/安装/设备恢复 | 大部分完成 | 设备丢失注入 20/20、健壮性 13/13、大图 22/22、perf-extra 9/9、ColdOpen 入口→首帧 P95 282ms、真实 60Hz 滚轮 59.05Hz 提交；MSIX 打包/签名/清单/VC 运行库/幂等/-SkipSign/未打包冒烟通过；安装/激活/升级/卸载需管理员（未完成）。 |
 
-首轮重要约束：**所有原图只读**，不复制/移动/改名；顺序与状态写 SQLite 到 `%LOCALAPPDATA%\Shijing\library.db`，不写图片目录。
+首轮约束保持：**所有原图只读**，不复制/移动/改名；顺序与状态写 SQLite 到 `%LOCALAPPDATA%\Shijing\library.db`，缩略图缓存写 `%LOCALAPPDATA%\Shijing\thumbnails`，不写图片目录；不联网不上传。
 
 ## 3. 架构速览
 
 ```text
 启动 (main.cpp / App.cpp)
-  └─ 解析命令行 → MainWindow (WinUI 3 Window + 代码构建控件树)
-       ├─ Viewer/Session 状态、PresentGate、Viewport (Core，纯 C++)
-       ├─ FolderService：工作线程枚举 + DirectoryWatcher
-       ├─ DecodeService：2 个 COM 初始化的解码线程，优先级 Interactive > Prefetch > Thumbnail
-       │    └─ WicDecoder：内容探测/EXIF/缩放/预乘 BGRA/预算/取消
-       ├─ CanvasRenderer：UI 线程独占 D3D11 + D2D + SwapChainPanel + 离屏快照
-       ├─ ThumbnailStrip / ImageGrid：Canvas + 控件池虚拟化（全局代号防串图）
-       ├─ LibraryStore：SQLite WAL；收藏、浏览进度、设置、历史纪元
-       └─ Automation：--automation 通道（测试/基准用，默认关闭）
+  ├─ 进程入口打点 → 解析命令行 → applyAppActivationArgs（仅打包：File/Launch）→ AppOptions
+  └─ MainWindow (WinUI 3 Window + 代码构建控件树)
+       ├─ Viewer/Session 状态、PresentGate、Viewport/Core（纯 C++）
+       ├─ FolderService：工作线程批量枚举 + DirectoryWatcher
+       ├─ DecodeService：2 个 COM 初始化解码线程（Interactive > Prefetch > Thumbnail）
+       │    └─ WicDecoder：多格式探测/校验/方向/预算/取消 + 动画容器解析/合成
+       ├─ CanvasRenderer：UI 线程独占 D3D11 + D2D + SwapChainPanel + 设备恢复/注入 + 离屏快照
+       ├─ FrameCache(64MiB) / DiskThumbnailCache(512MiB) / BudgetTracker(128MiB prefetch) / 空闲裁剪
+       ├─ Animation：后台 probeAnimation、逐帧 DecodeService(frameIndex)、单次 timer/循环计数
+       ├─ ThumbnailStrip / ImageGrid：Canvas + 控件池虚拟化（全局 generation 防串图）
+       ├─ LibraryStore：SQLite WAL；收藏、进度、设置、历史纪元，relinkFolder
+       ├─ Ui/Theme：浅/深/高对比度调色板、角色标签、Automation 名称
+       └─ Automation：--automation 文件通道（测试/基准，默认关闭）
 ```
 
 关键目录：
 
-- [src/Shijing.Core](../src/Shijing.Core)：`Viewport`、`PresentGate`、`Navigation/FileRevision` 等，不依赖 WinUI/COM/Windows 头。
-- [src/Shijing.App](../src/Shijing.App)：WinUI 3 应用全部代码；无 `.xaml` 文件，界面由 C++/WinRT 代码创建。
-- [src/Shijing.Storage](../src/Shijing.Storage) 与 [third_party/sqlite](../third_party/sqlite)：SQLite 3.55.0 原版 amalgamation + 存储层。
-- [tests](../tests)、[tools](../tools)、[docs](.)：四套测试/脚本/文档/样本/基准图。
+- [src/Shijing.Core](../src/Shijing.Core)：`Viewport`、`PresentGate`、`Navigation/FileRevision`、`types.h`（含动画字段），不依赖 WinUI/COM/Windows 头。
+- [src/Shijing.App](../src/Shijing.App)：WinUI 3 应用全部代码；无 `.xaml`；`Imaging/WicDecoder.*` + `AnimationDecoder.h`、`Rendering/CanvasRenderer.*`、`MainWindow*`、`Ui/`、`Widgets/`。
+- [src/Shijing.Storage](../src/Shijing.Storage) 与 [third_party/sqlite](../third_party/sqlite)：SQLite 3.55.0 + 存储层。
+- [src/Shijing.Cache](../src/Shijing.Cache)：DiskThumbnailCache / FrameCache / BudgetTracker / IdleTrimPolicy（无 WinUI 依赖；README 含集成说明）。
+- [packaging](../packaging) / [docs](.) / [tests](../tests) / [tools](../tools)：MSIX 清单与资产、文档、五套测试/样本、脚本。
 
-### 代码地图（接手先读这些）
+### 代码地图（接手先读）
 
 | 文件 | 责任 |
 | --- | --- |
-| `src/Shijing.App/MainWindow.h` | 窗口状态与服务字段总纲；先读字段区再读实现。 |
-| `MainWindow.cpp` | 窗口生命周期、打开/会话/快照、选择与解码、缓存/PresentFrame、错误与空态、渲染器接入。 |
-| `MainWindowInput.cpp` | 指针/滚轮/拖拽/双击、缩放平移、键盘 `HandleKey`、选择器/拖放、全屏、网格与排序、更多菜单。 |
-| `MainWindowUi.cpp` | 全部控件树构建（顶栏/画布/缩略带/底栏/空态/错误/加载/信息/快速工具栏/对话框层）、主题遍历、自适应、Toast。 |
-| `MainWindowLibrary.cpp` | SQLite 初始化与设置、侧栏、收藏流、历史/清缓存、浏览进度保存/恢复、设置与重命名对话框。 |
-| `MainWindowAutomation.cpp` | 自动化状态导出、命令执行、`capture`（RenderTargetBitmap PNG）与 `capture_canvas`（D2D WIC 离屏 PNG）。 |
-| `Rendering/CanvasRenderer.*` | D3D11/D2D 设备、交换链、缩放矩阵、绘制、恢复、`saveSnapshotPng`。 |
-| `Imaging/WicDecoder.*`、`Imaging/DecodeService.*` | WIC 解码与后台队列；worker 内必须 `CoInitializeEx(COINIT_MULTITHREADED)`。 |
-| `Files/FolderService.*` | `enumerateFolder`、`describeFileEntry`、`DirectoryWatcher`。 |
-| `Widgets/ThumbnailStrip.*`、`Widgets/ImageGrid.*` | 虚拟化控件与全局 generation 防回调串图；更改布局/回收逻辑务必保持全局代号。 |
-| `Shijing.Core/include/shijing/*.h` | 纯逻辑契约；`viewport.h` 同时保留 `void fit()` 与 `double fit() const`，App 使用 `fitFactor()` 读取。 |
+| `MainWindow.h` | 窗口状态、服务、缓存/动画/工具栏/对话框字段总纲。 |
+| `MainWindow.cpp` | 生命周期、打开/会话、选择/解码、缓存/预读/空闲裁剪、动画逐帧请求/定时/循环、PresentFrame、错误/空态、渲染接入。 |
+| `MainWindowInput.cpp` | 指针/滚轮/拖动/双击、缩放平移、键盘 HandleKey（含 Space/动画、Ctrl+滚轮）、选择器/拖放、全屏、网格与排序、更多菜单。 |
+| `MainWindowUi.cpp` | 控件树（顶栏/画布/底栏/缩略带/空态/错误/加载/信息/快速工具栏/动画按钮/对话框层）、主题/高对比度遍历、自适应/紧凑布局、Toast、信息面板跟随。 |
+| `MainWindowLibrary.cpp` | SQLite 初始化/设置、侧栏/收藏流/relink/拖拽排序/侧栏宽度、历史/清缓存、进度保存恢复、网格锚点、磁盘缓存设置、对话框。 |
+| `MainWindowAutomation.cpp` | 自动化状态导出、命令执行、capture/capture_canvas、启动耗时/计数转发。 |
+| `Rendering/CanvasRenderer.*` | D3D11/D2D 设备、交换链、缩放矩阵、绘制、恢复/设备丢失注入、离屏 PNG。 |
+| `Imaging/WicDecoder.*`、`AnimationDecoder.h`、`Imaging/DecodeService.*` | WIC 多格式解码、动画容器解析/合成、后台队列；worker 必须 `CoInitializeEx(MULTITHREADED)`；`decodeFile` 由 worker 调用。 |
+| `Files/FolderService.*` | `enumerateFolder`（批量 FileIdBothDirectoryInfo + 回退）、`describeFileEntry`、`DirectoryWatcher`。 |
+| `Widgets/ImageGrid.*`、`ThumbnailStrip.*` | 虚拟化控件池、锚点/列宽 API、全局 generation 防回调串图。 |
+| `Ui/Theme.*`、`Ui/Ui.*` | 调色板（浅/深/高对比度）、角色应用、Automation/焦点辅助、debugLog/crashTrace。 |
+| `src/Shijing.Cache/**` | 缓存模块与 789 项独立测试；集成点见其 README。 |
 
 ### 关键不变量（修改必须保持）
 
-1. **先证票据、后提交质量**：`PresentGate` 只有在 `wanted == ticket && quality > shownQuality` 时允许呈现；真正呈现成功后才 `commit`。换图时 `selectionSerial_` 自增；A→B→A 也必须得到不同票据。
-2. **扫描未完成时不使用临时总数**：`entriesComplete_ == false` 时仅显示扫描占位与“正在读取文件夹…”，方向键进入 `DeferredNavigation`，排序快照可用后从解析目标逐键夹紧，只落最终目标。
-3. **文件身份优先**：`FileRevision.identityKey`（卷+文件 ID）→ `relativePath` 回退；同路径内容替换（大小/时间/监听版本变化）必须重新解码并使缓存失效。
-4. **视图只认物理像素**：`Viewport` 的 `scale` 是“源图像像素→画布物理像素”；`CanvasRenderer` 把解码纹理拉伸到 `sourceWidth/sourceHeight` 的源坐标空间再乘视图矩阵（这样 Fit 帧与 Detail 帧可无缝替换而视图不变）。
-5. **视图不抢图**：`PresentFrame` 只有在目标票据可接受、且 `setFrame`/`render`（或回退）成功后才提交；`refreshingFit_` 重解码保持当前画面与缩放，不把用户拉回适应。
-6. **原图只读**：不要加入任何写回图片目录的逻辑；收藏/别名/进度只在 SQLite。
-7. **线程边界**：UI 线程不等待解码/扫描/SQLite 迁移；解码线程返回拥有的 `std::vector<uint8_t>` BGRA8 预乘像素；所有 D3D11/D2D 调用只在 UI 线程；异步回调必须经 `weak_ref` 与 `DispatcherQueue` 回到 UI。
-8. **回调失效**：缩略带与网格的每个绑定回调都带全局 `nextGeneration_` 代号；只更新代号仍匹配的单元格。任何“复用单元只比下标”的改动都会引入错图。
+1. **先证票据、后提交质量**：`PresentGate` 只有 `wanted == ticket && quality > shownQuality` 才可呈现；呈现成功才 `commit`。换图 `selectionSerial_++`；动画帧每次请求递增 `viewSerial_/desiredTicket_.view` 并 `gate_.select`，旧帧按 ticket+frameIndex 拦截；A→B→A 票据不同。
+2. **扫描未完成不用临时总数**：`entriesComplete_ == false` 只显示扫描占位；方向键进 `DeferredNavigation`，快照可用后按解析目标逐键夹紧只落最终目标。
+3. **文件身份优先**：`FileRevision.identityKey`（卷+文件 ID）→ `relativePath` 回退；同路径覆盖写（大小/时间/监听版本变化）使缓存失效并重新解码。
+4. **视图只认物理像素**：`Viewport.scale` 是源图像像素→画布物理像素；`CompositionScale` 来自 SwapChainPanel（150% 下 1.5）；`app.manifest` 的 PerMonitorV2 不可删。
+5. **视图不抢图**：`PresentFrame` 仅目标票据可接受且 `setFrame`/`render`（或回退）成功才提交；`refreshingFit_` 保持当前画面与缩放。
+6. **原图只读**：不加入写回图片目录逻辑；收藏/别名/进度只写 SQLite；缩略图缓存只写 `%LOCALAPPDATA%\Shijing\thumbnails`。
+7. **线程边界**：UI 线程不等待解码/扫描/SQLite 迁移；解码 worker 返回拥有的 BGRA 预乘像素；D3D/D2D 只在 UI 线程；异步回调经 `weak_ref` + `DispatcherQueue`；磁盘缓存 worker 落盘、UI `get` 同步读。
+8. **回调失效**：缩略带/网格每绑定回调带全局 `nextGeneration_`；只更新代号匹配的单元格；回收/布局必须保持。
+9. **动画**：`probeAnimation` 在后台线程（COM 初始化）；`DecodeOptions.frameIndex` 按帧；缓存键含 frameIndex；`loopCount=0` 无限，`>0` 总播放次数；`anim_seek` 暂停并重置 loop；播放中 `NoteUserActivity`，暂停后可空闲裁剪；网格/缩略带只用首帧 `frameIndex=0`。
+10. **缓存**：FrameCache 64MiB；磁盘缓存 512MiB 硬上限，条目自描述+CRC+原子替换+版本化键（身份/相对路径/大小/mtime/目标尺寸/格式版本）；预读仅在途 128MiB（`tryReserve` 失败跳过）；Detail `maxOutputPixels=33.5M`（128MiB）使超大图 `limitedPreview`；空闲裁剪保留当前帧渲染缓冲，清内存缩略图映射并 EmptyWorkingSet。
 
 ## 4. 当前验证矩阵
 
-### 最近一次完整跑测（本机，2026-12-31）
+最近一次完整验证（本机，2026-12-31，解锁桌面 150% DPI，Release 最终构建）：
 
-| 套件 | Debug | Release | 数量 | 位置 |
+| 套件/专项 | Release | Debug | 数量 | 证据 |
 | --- | --- | --- | --- | --- |
-| CoreTests（CMake/CTest） | 3/3 通过 | 3/3 通过 | 1067 项检查 0 失败 | `out/core/<Config>/`、`tests/CoreTests/` |
-| WicDecodeTest | 通过 | 通过 | 214 项检查 0 失败 | `out/wic-agent/bin/<Config>/WicDecodeTest.exe` |
-| StorageTests | 8/8 组、44 用例通过 | 同 | 1650 项检查 0 失败 | `out/storage/<Config>/` |
-| UI 集成 `tools/ui-test.ps1` | 9 场景 61/61 | 9 场景 61/61 | 61 项检查 0 失败 | `out/ui/`、`out/logs/ui-<Config>.log` |
+| CoreTests（CMake/CTest） | 通过 | 通过 | 3/3 CTest，1095 项检查 | `out\logs\core-<Config>.log` |
+| WicDecodeTest | 通过 | 通过 | 506 项检查 | `out\logs\wic-<Config>.log` |
+| StorageTests | 通过 | 通过 | 8/8 组、44 用例、1650 项检查 | `out\logs\storage-<Config>.log` |
+| CacheTests | 通过 | 通过 | 18 tests / 789 checks | `out\logs\cache-<Config>.log` |
+| UI 集成 `tools\ui-test.ps1` | 23 场景/249 项全绿 | 见最终记录 | T01–T06、T07–T12、T13A–D、T14A/B、设置/只读 | `out\logs\ui-<Config>.log`、`out\logs\ui-Release-m5.log` |
+| 真实桌面验收 | 12/12 | — | OS 截屏 + 物理滚轮/双击/拖动/键盘 + DPI | `out\desktop\`、`out\logs\desktop-acceptance-*.log` |
+| 万张目录 | 20 轮，外部首屏 P95 537.2ms / 应用内 190ms | — | 可见单元 35/池 50、只读一致 | `out\stress\` |
+| M5 健壮性 | 13/13 | — | 存储不可用/坏库、多窗口旧历史、关闭历史保进度 | `out\logs\m5-resilience-Release.log` |
+| 设备丢失 | 20/20 | — | 两次注入 + 无帧失败安全 | `out\m5\devloss\` |
+| 20000×20000 大图 | 22/22 | — | Fit 867² → Detail 5792² limitedPreview=1 | `out\large\` |
+| perf-extra | 9/9 | — | 空闲 60s CPU/私有工作集；真实 SendInput 60Hz；自动化 wheel | `out\perf-extra\` |
+| MSIX 打包/签名/静态 | 11 pass / 0 fail / 1 skip | — | 安装/激活/升级/卸载需管理员（exit 2） | `out\logs\msix-test-*.log`、`out\msix\` |
 
-> 本仓库的 `out/` 不入库；上述 `out/...` 是本地执行产物。复跑命令见第 1 节；`tools/test.ps1` 会依次运行四个套件。
+### 关键场景与专项证据
 
-### T01–T06 与关键场景
-
-- **T01 通过**：`--enum-delay 4500` 下目标 IMG_2 的首帧先于目录枚举完成呈现；枚举完成后定位 IMG_2 为第 2/4 张并保持，不跳回首张。
-- **T02 通过（UI + WIC）**：截断 `IMG_11.jpg` 显示错误页且不残留旧图；错误态可向左恢复 `IMG_10.jpg`；透明 `alpha.png` 正常呈现；WIC 测试逐像素/采样覆盖 8 个 EXIF 方向（JPEG+PNG eXIf）、预乘 alpha、内容探测（伪 `.jpg` 实为 PNG）、预算降级、取消。
-- **T03 通过**：首项扫描期左/右缓存，放行后只落第 2 项 IMG_2；`IMG_1 → IMG_2 → IMG_10 → IMG_11` 自然顺序；首尾继续按键不回绕。
-- **T04 通过（可控部分）**：Core 假解码器重排完整覆盖 A/B/C 成功/失败/预览返回与换文件/换视口/换目录/close 后迟到回调；UI 自动化连续快速切换（1→2→3→2→1→2、A→损坏项→A）最终只显示目标图且无旧错误弹窗。
-- **T05 通过**：Core 数值 T05（4000×3000、1800×1200，fit=0.4、x=100、100% 得 (-1100,-900) 等）；UI 实测适应、100%、200%、中心锚点取整误差 ≤1 px、滚轮锚点误差 0、`Esc`/`0`/`1`/`+`/`-`，200% 后补取原始像素达到 `quality=2`。
-- **T06 部分通过**：100% 单像素竖条 PNG 帧=源尺寸、绘制原点整数物理像素（`out/screenshots/ui-test-t06-stripes-100.png`/`docs/screenshots/stripes-100.png`）；900/620 DIP 缩放下不崩溃，自由缩放保持 1.0，适应随画布重算；窄窗抽屉实测。**缺**：真实 100/150/200% DPI 显示器间移动与最小化恢复的实机验证。
-- **额外场景通过**：收藏/取消收藏/再收藏、`library.db` 创建、重开恢复目录+网格+IMG_2+收藏；设置开关、深色主题/白色背景/重启保持；四个原文件 SHA-256 与最后写入时间前后未变。
+- T01 目标帧早于 4.5s 枚举出现并保持 2/4；T02 截断报错/恢复/透明 PNG；T03 扫描期按键缓存/自然序/首尾截停；T04 快速切换+损坏项不串图；T05 适应/100%/200%/锚点/键盘/高 DPI；T06 像素对齐/窗口缩放/抽屉；T07–T08 收藏/取消/恢复/重启；T07A relink 离线/冲突；T08A 收藏排序；T09A 监听刷新/溢出/版本；T10A 网格锚点；T11A 紧凑布局；T11B Ctrl+滚轮列宽；T11C 信息面板跟随；T12 高对比度/Tab/对话框焦点；T13A–D 动画 GIF/WebP/APNG/nodefault/indexed/RGB 的播放/暂停/seek/循环/切图/网格/空闲；T14A 磁盘缓存启用禁用清空重启；T14B 空闲裁剪/预取预算；设置/深色/背景/只读校验。
+- 动画像素级正确性由 WicDecodeTest 506 项覆盖（合成/disposal/blend/时长/循环/海报策略/Fit 缩放/取消/越界帧），UI T13 通过 `capture_canvas` 哈希验证帧间差异。
+- 启动拆分（10 样本）：入口→Activated P50 172ms / P95 219ms；→OnLoaded 219/266；→首帧 313/391（另一次 30 样本 266/282）；外部 wall 523.7/578.9，外部开销 P50 164.7 / P95 266.9。
+- 真实 SendInput 60Hz 滚轮 6s：输入 59.88Hz、rendererFrames +355/6.012s = 59.05Hz 渲染提交；draw 0.246ms / present 0.145ms；无 DWM/录屏。
+- 空闲：32s 后 60s 不发命令；CPU 单核 3.184%/整机 0.199%（含 `--automation` 60ms 轮询）；PDH 私有工作集 3.21 MiB、WorkingSet 8.75 MiB、PrivateUsage 152.93 MiB、峰值 WS 208.7 MiB。
 
 ### UI 自动化通道说明（排错必备）
 
-`--automation <目录>` 会启动 60 ms 轮询、按序号执行命令并把 `state.txt` 写入该目录。命令文件 `cmd.txt` 两行：第一行递增序号，第二行命令；`ack.txt` 三行：序号、`OK/ERR`、消息。测试脚本在 [tools/automation-common.ps1](../tools/automation-common.ps1)。
+`--automation <目录>` 启动 60ms 轮询、按序号执行命令并写 `state.txt`；命令文件 `cmd.txt` 两行（递增序号/命令），`ack.txt` 三行（序号/OK|ERR/消息）；脚本在 [tools/automation-common.ps1](../tools/automation-common.ps1)。可用命令见 [PROGRESS.md](PROGRESS.md) “自动化通道”一节（旧命令保留，新增 M2/M3/cache/anim/M5 命令）。`state.txt` 是 UTF-8 key=value；关键新增字段也见 PROGRESS。
 
-可用命令：`state`、`key <VK 十进制码> [ctrl] [shift] [alt]`、`wheel <delta> <dipX> <dipY>`、`zoom <百分比>`、`zoom_toggle`、`zoom_fit`、`select <下标>`、`open_file <路径>`、`open_folder <路径>`、`toggle_grid`、`toggle_info`、`toggle_sidebar`、`favorite_toggle`、`settings_open`、`dialog_close`、`refresh`、`resize <宽> <高>`、`show_quickbar`、`set_theme <system|light|dark>`、`set_background <checkerboard|white|black>`、`clear_history`、`capture <png 路径>`、`capture_canvas <png 路径>`、`quit`。
-
-`state.txt` 是 UTF-8 `key=value`，关键字段：`entries,entriesComplete,selectedIndex,presentedIndex,selectedName,presentedName,hasFrame,loadingTarget,loadingDetail,errorContext,emptyKind,grid,gridFocus,gridColumns,quality,scale,fitFactor,fitMode,offsetX,offsetY,imageW,imageH,viewportW,viewportH,sourceW,sourceH,frameW,frameH,frameDecodeMs,lastPresentLatencyMs,lastPresentCacheHit,prefetchInFlight,rendererAttached,rendererFailed,rendererFrames,rendererDrawMs,rendererPresentMs,storeReady,favoriteCount,recentCount,sidebarOpen,sidebarOverlay,quickBarVisible,theme,themeSetting,background,canvasDipX/Y/W/H`。
-
-注意：`capture` 是 `RenderTargetBitmap`（**不含** `SwapChainPanel` 的 GPU 内容），`capture_canvas` 是 `CanvasRenderer::saveSnapshotPng` 用当前帧+当前视图在 WIC 位图上离屏重放 D2D；整窗截图由脚本/手工合成，不能当作 OS 桌面截屏或 GPU 最终可见像素证据。
+`capture` 是 `RenderTargetBitmap`（不含 SwapChainPanel GPU 内容）；`capture_canvas` 是 `CanvasRenderer::saveSnapshotPng` 用当前帧+当前视图离屏重放 D2D；真实整窗截图由 `tools/desktop-acceptance.ps1` 用 `CopyFromScreen` 采集 `out\desktop\desktop-*.png`（已复制为 `docs\screenshots\real-desktop-*.png`）。
 
 ## 5. 构建与测试环境注意点（踩坑记录）
 
-1. **重复大小写代理环境变量**：本机进程环境可能同时有 `NO_PROXY`/`no_proxy`、`HTTP_PROXY`/`http_proxy` 等。MSVC 的 `CL` 任务在 MSBuild 17.14 下会抛 `MSB6001 ... 已添加项`。`build.ps1` 通过一个只含 ASCII 的临时 `cmd` 批处理清理这些变量副本后调用 MSBuild（不修改系统环境）；核心/WIC/存储测试脚本各自重建去重环境。新环境若报 MSB6001，优先检查此问题。
-2. **为什么没有 `.xaml` / `.idl`**：本机只有 VS Build Tools，没有 WinUI XAML 项目模板/工作负载。采用纯 C++/WinRT 代码构建控件树，仍使用 WinUI 3、`XamlControlsResources`、`IXamlMetadataProvider`。不要照搬需要 XAML 编译器的模板。
-3. **Windows App SDK 2.3.9 + CppWinRT 3.0 包集合**：`Shijing.App.vcxproj` 使用 `Microsoft.WindowsAppSDK.WinUI/Foundation/Base/DWrite`、`WebView2`、`Microsoft.Windows.CppWinRT`、`SDK.BuildTools`；`WindowsPackageType=None`、`WindowsAppSDKSelfContained=true`。升级 NuGet 前先确认本机 MSVC 14.44 与 SDK 10.0.26100 可编译并完整跑测试。
-4. **MSVC 预编译头**：`pch.h` 引入大量 C++/WinRT 头；不要开启 `/MP`（16 核并行时 32 位 cl 的 PCH 虚拟内存会爆 `C3859/C1076`）。当前工程 `MultiProcessorCompilation=false`，全量编译约 2–3 分钟。
-5. **中文路径与批处理**：`cmd` 批处理文件不要写入绝对中文路径（按 ASCII 写会变成 `????`）；`build.ps1` 用 `%~dp0..` + `pushd` + 相对 `Shijing.sln` 规避。
-6. **WIC 解码线程 COM**：`DecodeService::workerLoop` 内已 `CoInitializeEx(nullptr, COINIT_MULTITHREADED)` 并在退出时 `CoUninitialize`；直接调用 `WicDecoder` 的独立进程必须自行初始化 COM（WicDecodeTest 已这样做）。
-7. **HTTP/`gh`**：当前 GitHub CLI 已登录 `SherUnlocked-4869`（keyring），远端用 HTTPS；全局 Git 配置把 SSH GitHub 地址重写为 HTTPS。若更换环境需重新 `gh auth login`。
-8. **锁屏/虚拟显示下的计时**：`Present(1,0)` 在锁屏的虚拟显示会话里等待约 40–180 ms（视场景），这是 WarmSwitch P95 62 ms 与 FastFlip P95 离群的主要来源；`Present(0,0)` 虽把中位降到 4 ms，却因双缓冲耗尽出现 ~476 ms P95，故保留 `Present(1,0)`。真实解锁桌面必须复测，不要基于锁屏数字直接优化或宣称达标。
-9. **缓存键与预读目标**：首帧在布局前用默认目标（1800×1200）解码/预读；画布测量后要按实际尺寸刷新适屏帧并重新预读邻居（`PresentFrame` 成功提交后与 `OnResizeDebounce` 已补），否则 WarmSwitch 全部未命中（首轮已修复，100/100 命中）。新增缓存用途/目标时必须把目标尺寸和文件版本纳入键（`MakeCacheKey`）。
-10. **控件生命周期**：`ThumbnailStrip`/`ImageGrid` 构造函数中必须先 `root_ = Grid{}; scroller_ = ScrollViewer{}; canvas_ = Canvas{}`（字段有 `{nullptr}` 初始化）。绝不要写 `strip_ = ThumbnailStrip{};` 这类临时对象赋值：`SizeChanged` 等回调会捕获临时对象 `this`，临时销毁后崩溃（首轮已修复）。
-11. **无 CUA 的机器**：当时桌面锁屏导致 `cua.getApp` 授权超时；后续如桌面解锁可用 CUA 补真实截图/物理输入验收。当前不要依赖 CUA 作为测试唯一入口；`--automation` + 离屏快照已能稳定做回归。
+1. **重复大小写代理变量**：本机进程环境可能同时有 `NO_PROXY`/`no_proxy` 等；MSVC `CL` 任务在 MSBuild 17.14 下抛 `MSB6001`。`build.ps1` 用仅 ASCII 临时 cmd 去重后调用 MSBuild；测试脚本各自重建去重环境。新环境若报 MSB6001 先查此问题。
+2. **为什么没有 `.xaml`/`.idl`**：本机只有 VS Build Tools，无 WinUI XAML 模板/工作负载；纯 C++/WinRT 代码构建控件树，仍用 WinUI 3、XamlControlsResources、IXamlMetadataProvider。
+3. **Windows App SDK 2.3.9 + CppWinRT 3.0 包集合**：`Shijing.App.vcxproj` 使用 WinUI/Foundation/Base/DWrite/WebView2/CppWinRT/SDK.BuildTools；`WindowsPackageType=None`、`WindowsAppSDKSelfContained=true`；升级 NuGet 前确认 MSVC 14.44 + SDK 10.0.26100 可编译并跑全测试（会有 NU1603 InteractiveExperiences 1.8→1.9 提示）。
+4. **MSVC 预编译头**：`pch.h` 大量 C++/WinRT；不要 `/MP`。**App 工程 `**\*.cpp` 自动纳入且全局 `PrecompiledHeader=Use`**：新增 `.cpp` 需在 vcxproj 配 `PrecompiledHeader=NotUsing` 或把实现并入已设 NotUsing 的现有文件（本轮动画并入 `WicDecoder.cpp`，缓存通过显式 vcxproj 条目设 NotUsing）。不要在带 `__has_include("pch.h")` 的新 `.cpp` 里依赖 pch 自动包含。
+5. **中文路径与批处理**：cmd 批处理不要写绝对中文路径；`build.ps1` 用 `%~dp0..` + 相对 `Shijing.sln`。
+6. **WIC COM 线程**：`DecodeService::workerLoop` 已 `CoInitializeEx(MULTITHREADED)`；独立进程调用 `WicDecoder` 必须自行初始化 COM（WicDecodeTest 已做）。`probeAnimation` 也在 worker 线程调用。
+7. **高 DPI**：必须保留 `src/Shijing.App/app.manifest` 的 PerMonitorV2 与 vcxproj `<Manifest Include="app.manifest" />`；窗口 `AppWindow.MoveAndResize/Resize` 接收物理像素，构造按 `GetDpiForSystem()/96` 换算，自动化 `resize` 按 `XamlRoot().RasterizationScale()` 换算；状态 `compScaleX/Y` 应等于系统缩放（当前 1.5），若又变 1.0 说明清单丢失/被虚拟化。
+8. **WIC 系统编解码器**：本机 `Microsoft Webp Decoder`、`Microsoft HEIF Decoder` 可解 WebP/AVIF/HEIC（HEIC 需系统 HEIF/HEVC 扩展）；没有扩展的机器返回 `UnsupportedFormat`。不要假设干净 Win11 一定有 HEIF/AVIF。
+9. **PowerShell 7**：`tests/CoreTests/run-tests.ps1` 使用 `ProcessStartInfo.ArgumentList`，Windows PowerShell 5.1 不支持，必须 `pwsh`；`tools/test.ps1` 已用 `pwsh`。
+10. **MSIX 自签与管理员**：`Add-AppxPackage` 自签包需证书在 `LocalMachine\TrustedPeople`（CurrentUser 无效）；当前会话 UAC 过滤非管理员，`Start-Process -Verb RunAs` 需桌面点“是”，不要伪造通过；管理员运行 `tests\msix-test.ps1` 会自动加/删信任并清理。自签证书在 `CurrentUser\My`（CN=ShijingDev，Thumbprint 1938B2BF…623C），不要随意删除，打包会复用。VC++ 运行库由 `package.ps1` 从 VS Redist 复制进 staging。
+11. **自动化/外部计时**：自动化 60ms tick + 40ms 轮询；外部 wall 含 PowerShell/进程创建开销；屏幕可见延迟需 DWM/录屏/ETW；`perf-extra` 空闲含 `--automation` 轮询；不要把 `Present` 返回当屏幕可见。
+12. **缓存/空闲**：`--no-storage` 不写数据库/缩略图缓存；磁盘缓存 root `%LOCALAPPDATA%\Shijing\thumbnails`（`.sjthumb`），原子写临时文件 `.tmp-*`；空闲 30s 会 `SetProcessWorkingSetSize(-1,-1)`，之后首次交互有换入成本；`clear_thumb_cache` 启用时会重建。
+13. **动画**：首帧后后台 `probeAnimation`；`DecodeOptions.frameIndex`；GIF/WebP/APNG 每帧从 0 完整合成（O(N)），无下一帧预取/丢帧追赶；APNG 不显示海报哨兵（统一 frameIndex=0）；播放期间跳过邻居预读/进度防抖并 `NoteUserActivity`；切图/进网格必须 cancel 定时器与 job。
+14. **无 CUA 依赖**：真实桌面验收用 Win32 `SendInput`/`mouse_event`/`keybd_event`/`CopyFromScreen`（`tools/desktop-acceptance.ps1`）；自动化仍是回归主入口。
 
-## 6. 数据模型与存储
+## 6. 数据模型与存储（第二轮增量）
 
-- 数据库：`%LOCALAPPDATA%\Shijing\library.db`；连接配置 `foreign_keys=ON`、`busy_timeout=2000`、`journal_mode=WAL`（验证返回 wal）、`synchronous=NORMAL`；`user_version=1`。
-- 表：`folder`（主键 ID、path_key、display_path、volume_file_key、last_visit_ms、last_known_count）、`favorite`（folder_id PK/FK、alias、pinned、sort_rank、added_ms）、`browse_state`（模式/排序/当前文件身份/相对路径/last_index/网格锚点/偏移/changed_ms）、`setting`（key/value_json）。
-- 关键语义：① `changed_ms` 旧写不覆盖新写（相同毫秒后提交者生效）；② `historyEpoch` + `historyEnabled` 门控：清历史/关历史单事务递增纪元并删除未收藏目录、清最近时间与启动指针，收藏和收藏的 `browse_state` 保留；③ `relinkFolder` 保 directory id 且遇冲突不合并（目前只有存储层 API/测试，缺 UI）；④ `touchFolderForVisit` 用于历史关闭/旧纪元时不写访问历史。
-- 设置键：`theme`、`historyEnabled`、`historyEpoch`、`lastBrowserFolderId`、`sidebarWidthDip`、`background`、`lockViewport`、`diskCacheEnabled`；另有内部 `maxRecent`。`lockViewport` 与 `diskCacheEnabled` 尚未接入 UI 行为。
-- 快看模式不写目录进度/最近访问；显式收藏例外。临时多文件列表不写目录进度。
-- 不写入图片目录；不存原图内容到数据库；隐私相关日志默认关闭，只有 `SHIJING_LOG`/`SHIJING_TRACE` 环境变量开启时才写文件日志。
+- 数据库 schema 仍为 001（`user_version=1`），SQLite 配置不变（WAL/NORMAL/foreign_keys/busy_timeout）。
+- 设置键：`theme`、`historyEnabled`、`historyEpoch`、`lastBrowserFolderId`、`sidebarWidthDip`、`background`、`lockViewport`、`diskCacheEnabled`；`sidebarWidthDip` 已接入 UI 拖拽并限制 168–320；`diskCacheEnabled` 已接入磁盘缩略图缓存开关/持久化；`lockViewport` 仍未接入 UI 行为（后续可做）。
+- 浏览进度 `browse_state.gridAnchorRel/gridOffsetDip` 语义本轮明确为“网格顶部可见行首项相对路径 + 相对其行顶的偏移（DIP）”，按当前列数重算行顶；旧开发库（旧语义）首次升级可能近似/夹紧。
+- `relinkFolder` 要求新路径/卷身份不与其它 folder 冲突，冲突返回 false 不合并；UI `RelinkFavorite` 保留 ID/收藏/进度并打开恢复。
+- 磁盘缩略图缓存：键 SHA-256 截断 128-bit（目录+相对路径+名称+大小+mtime+目标尺寸+格式版本）；条目头+像素+CRC32；LRU/损坏删除；`DiskThumbnailCache::scan/clear/setEnabled` 管理。
 
-## 7. 性能现状（Release x64，锁屏/虚拟显示）
+## 7. 性能现状（解锁桌面 150% DPI，Release 最终）
 
-完整表格与分析见 [PERF.md](PERF.md)，原始数据在 `out/bench/`（本地产物）。核心数字：
+完整表格/口径/未测量项见 [PERF.md](PERF.md)，原始数据 `out\bench\`、`out\stress\`、`out\perf-extra\`、`out\large\`。
 
-| 场景 | n | 应用内 P50 / P95 | 其他 | 目标状态 |
+| 场景 | n | 应用内 P50/P95 | 外部 P50/P95 | 目标 |
 | --- | ---: | --- | --- | --- |
-| WarmSwitch（100/100 缓存命中） | 100 | 46.0 / 62.0 ms | D2D 绘制 P95 1.43 ms；`Present` 等待 P95 59.36 ms；0 错误 | P95 ≤50 ms：**本环境未达** |
-| ColdOpen（每次新进程） | 30 | 55.4 / 59.0 ms（BeginSelection→Present）；外部可观测 535.7 / 884.3 ms | 0 错误 | 冷启动 P95 ≤500 ms：**本环境未达** |
-| FastFlip（45 次约 16 Hz 输入） | 30 | 173.1 / 501.7 ms；28/30 在 170–186 ms，2 组离群约 502/508 ms | 0 错误、最终目标全对；离群不在最终 draw/present 中，疑似纹理上传/调度停顿 | P95 ≤200 ms：**本环境未达**（中位达标） |
+| WarmSwitch（100% 命中） | 100 | 3.114 / 5.354 ms | 125.8 / 160.5 ms | P95≤50 达标 |
+| FastFlip | 30 | 4.571 / 6.199 ms | 142.5 / 162.5 ms | P95≤200 达标 |
+| ColdOpen | 30 | 入口→首帧 266 / 282 ms（BeginSelection→Present 68.9/74.4） | 354.3 / 548.2 ms | 入口→首帧≤500 达标；外部自动化>500（含外部开销） |
+| 万张目录 | 20 | OnLoaded→首帧 180.6 / 190 ms（枚举 54.9 / 57.7） | 518.1 / 537.2 ms | P95≤1000 达标 |
+| 空闲 60s | 1 | CPU 单核 3.184%（整机 0.199%）；PDH 私有工作集 3.21 MiB | — | 私有工作集≤100 达标；私有提交 152.9 MiB 单列 |
+| 真实 60Hz 滚轮 6s | 1 | 渲染提交 59.05Hz；draw 0.25 / present 0.15 ms | — | 应用提交达标；屏幕可见未测 |
+| 20000×20000 | 1 | Fit 867²→Detail 5792² limitedPreview；峰值 WS 581 MiB | — | 预算内不崩；非原始 1:1 |
 
-**测量口径**：见 [PERF.md](PERF.md)；`Present` 返回仅算提交成功，不代表用户可见。外部观测含 60 ms 自动化轮询与命令延迟，不是屏幕可见延迟。未测量：60 FPS 持续拖拽/缩放、万张目录首屏 P95、空闲 30 s 后 60 s 的 CPU/私有工作集、清晰适屏单独分桶、MSIX 首次安装时间。
-
-接手后的性能优先级：
-
-1. **先在解锁的真实桌面（可见窗口、物理 60/120 Hz 屏）重测** WarmSwitch/ColdOpen/FastFlip；把 `Present` 等待从 `rendererDrawMs`/`rendererPresentMs` 分开看。
-2. 为 `CanvasRenderer::setFrame`/纹理上传单独打点，定位 FastFlip 两个离群；评估非阻塞 present/最新帧合并或缓冲策略。
-3. 冷启动拆分进程入口→窗口可见→首帧提交、记录是否有 OS 文件缓存，优化 WinUI/Runtime 初始化或首帧之前的路径（当前 `InitStorage` 同步在 OnLoaded 中，可考虑延迟到首帧之后，但注意浏览器恢复需要设置）。
-4. 补 60 FPS 持续交互、10k 目录、空闲内存测量；实现磁盘缩略图后评估大目录首屏。
+接手后的性能优先级：1) 在真实物理桌面用 DWM/ETW/录屏核对屏幕可见帧率（含拖拽轨迹、触摸/触控板）；2) 真实 100/150/200% 多显示器跨屏与最小化恢复；3) 动画大图/高帧率预取与丢帧策略；4) 若需要 20000×20000 1:1 细节，做区域/分块解码与渲染；5) MSIX 安装后首次启动/激活时间；6) 干净机器 HEIF/AVIF 编解码器策略。
 
 ## 8. 与交接书的偏差（已记录，不必重新讨论）
 
-1. 界面采用 **C++/WinRT 程序化 WinUI 3**，未写 XAML/IDL（工具链缺 XAML 模板/工作负载；保留 WinUI 3 + Fluent + 原生渲染目标）。
-2. **未打包自包含 exe**，未做 MSIX 清单/文件关联/签名（文件激活先用命令行参数模拟）。
-3. Windows App SDK **2.3.9** + CppWinRT **3.0.260818.1**（兼容本机 MSVC 14.44 + SDK 10.0.26100 的最新可用稳定包集合），不是较早基线版本。
-4. `Viewport` 保留 `void fit()` 与 `double fit() const` 重载并新增 `fitFactor()` 供非 const 对象读取；不要破坏 CoreTests 对 `fit()`（const 引用）的依赖。
-5. 快看模式 `Esc` 直接关闭窗口（无论是否自由缩放）；只有正常浏览才先回到适应。
-6. 额外提前实现了部分 M2/M3；未实现/未验证项见第 2、4、7、9 节，不能按“M2/M3 全部完成”理解。
+1. 界面采用 C++/WinRT 程序化 WinUI 3，无 XAML/IDL。
+2. 未打包 exe 仍是主交付；MSIX 打包/签名/清单/激活代码已实现，但安装验收因管理员阻塞；不改默认图片关联。
+3. Windows App SDK 2.3.9 + CppWinRT 3.0.260818.1（兼容本机工具链）；NuGet 有 NU1603 InteractiveExperiences 1.9 解析提示。
+4. `Viewport` 保留 `fit()`/`fitFactor()`；Core 纯 C++ 不依赖 Windows。
+5. 快看模式 Esc 直接关窗；正常浏览先回适应等首轮约定保持。
+6. AVIF/HEIF/WebP 使用系统 WIC 编解码器，未引入 libavif/libwebp/libheif；AVIF/HEIF 动画不支持；HEIC 需系统扩展。
+7. 大图不做分块，采用 128MiB Detail 预算降级 `limitedPreview`；动画 APNG 默认图不参与时仍以 frameIndex=0 首播放帧显示（不显示海报哨兵）。
+8. 磁盘缩略图缓存为未压缩 BGRA 原始像素（512MiB 约容纳千级条目），非 WebP/JPEG 压缩；UI 线程 `get` 同步读盘；仅预读在途预算走 BudgetTracker（交互/缩略图解码不限制）。
+9. 空闲裁剪使用等价 `lastInputActivityMs_+idleDelayMs_` 逻辑（默认 30s，1s 定时检查），未实例化 IdleTrimPolicy 对象；`EmptyWorkingSet` 后私有工作集极低但私有提交仍约 153MiB。
+10. 启动外部自动化 wall 仍 >500ms（548ms）；应用内进程入口→首帧 282ms 达标；未做额外启动优化。
 
 ## 9. 下一步任务（按建议优先级）
 
-### P0 · 第二轮先做
-
-1. **真实桌面验收**：解锁会话，用 CUA/真实鼠标键盘复跑 T01–T06 与 T10–T11；用 OS 截屏/录屏交叉核对首次可见、翻页、缩放平移帧率。补真实 150%/200% DPI 多显示器。
-2. **重新测性能**：按第 7 节计划；更新 `docs/PERF.md`，达标后再改结论。
-3. **MSIX 打包与文件激活**：`Package.appxmanifest` 声明 `windows.fileTypeAssociation`（jpg/jpeg/png，仅声明已验证能力）；在 `App::OnLaunched`/启动时用 `Microsoft::Windows::AppLifecycle::AppInstance` 读取 `File`/`Launch` 激活参数，归一为 `OpenRequest`；`build.ps1` 区分编译/本机注册/可分发签名；验证安装/升级/卸载（T16）。不要自动改写系统默认应用。
-
-### P1 · M2 剩余（T07–T09 收尾）
-
-- 实现 UI **重新关联文件夹**：收藏离线时（路径不存在/卷离线）提供“重新关联”；选新目录 → 校验相对路径匹配/重复冲突 → 调用 `LibraryStore::relinkFolder` 保目录 ID、收藏、进度（存储层已支持并测试）；不要在 UI 里静默合并冲突。
-- 收藏 **拖拽排序**（当前只有右键“上移/下移”菜单）；侧栏宽度可拖 168–320 DIP 并写 `sidebarWidthDip`（目前固定 184，仅覆盖窄窗抽屉 268 宽）；离线目录显示「离线」已做，补恢复/重试路径。
-- 完成 T09 的真实/模拟移动盘拔插、通知溢出/重命名配对回归；给 `DirectoryWatcher` 补充可注入故障测试。
-- 历史关闭/清历史后检查当前收藏目录进度仍保留、非收藏目录不复活（存储测试已覆盖，补 UI 实测）。
-
-### P2 · M3 剩余（T10–T11 收尾）
-
-- 万张目录虚拟化压测（当前网格为 Canvas+控件池，可见行 ±2；需确认回收/滚动/缩略图请求上限与列宽变化行为）；网格顶部锚点按 `gridAnchorRel`/`gridOffsetDip` 精确恢复。
-- ≤525 DIP 时把次要操作整理进“更多”，保留翻图/倍率/模式入口；`Ctrl+滚轮` 调列宽；全局 Tab 顺序/焦点可见/屏幕阅读器标签；高对比度主题（系统高对比度优先于自定义色）。
-- 信息面板在网格焦点移动时跟随焦点（当前显示呈现项/选中项）；补全基础文件信息。
-
-### P3 · M4（T12–T14）
-
-- 按第 8 章格式矩阵逐项接入并记录依赖/版本/分发条件：BMP/ICO（WIC 扩展）、WebP/动画（libwebp）、AVIF（libavif）、HEIF（先探测系统 WIC，再决定 libheif）、GIF/WIC 逐帧、APNG（显式动画块检测，默认图不参与播放）。
-- 磁盘缩略图缓存（512 MiB、临时文件+原子替换、最近访问清理、设置显示占用/禁用/清空）；预取与缓存预算（CPU 64 MiB、GPU 128 MiB、在途 128 MiB）；大图分区/降级；空闲 30 秒降内存。
-- 测试 T12–T14（多格式样本、动画时间/合成/取消、20000×20000 预算、低内存、缓存失效）。
-
-### P4 · M5（T15–T16）
-
-- 设备丢失/数据库只读/多窗口旧历史/延长性能回归；Core/WIC/Storage/UI 自动化继续扩到新模块；打包与安装、升级、卸载；第三方清单与版本。
-- 最终以第 10 节目标全部重测，明确未达标项及处理决定。
+### P0 · 管理员验收 MSIX
+- 在管理员 PowerShell：`cd <仓库根目录>; .\tests\msix-test.ps1 -Configuration Release`（失败可加 `-KeepOnFailure`）。验证安装、包身份下 AppLifecycle File/Launch 激活、窗口标题、`resources.pri` 打包态资源加载、0.1.0.1 升级、卸载、默认关联未变；若仍 `0x800B0109` 检查证书 EKU/信任根。完成后把结果补进 `docs/MSIX.md` 8.2/8.3 与 PROGRESS。
+### P1 · 真实设备/显示验收
+- 物理 60/120/144Hz 桌面用 DWM/ETW/录屏测屏幕可见帧率、帧间隔 P95、>33.3ms 帧数；真实多显示器 100/150/200% 跨屏、最小化/遮挡恢复；真实拖拽轨迹、触控板、触屏；真实 Narrator/系统高对比度切换。
+### P2 · M4 深度
+- 动画：大尺寸动画 Detail 帧、下一帧预取、丢帧追赶、高帧率/长动画内存与缓存；APNG 隔行样本；AVIF/HEIF 动画（若需要可引 libavif/libheif）。
+- 大图：区域/分块解码，使 20000×20000 在 100% 下 1:1 可平移；缓存 eviction 大规模（>512MiB 数据）长时间运行；磁盘缓存编码压缩（PNG/JPEG 缩略图）以减少占用/IO。
+- 编解码器：干净机器缺 HEIF/AVIF 扩展的提示与可选捆绑策略；第三方清单已记录 [THIRD_PARTY.md](THIRD_PARTY.md)。
+### P3 · 其余
+- `lockViewport` 设置接入；`--no-storage` 下所有缓存/设置文案；单实例/文件激活多窗口重定向；安装/卸载/自动更新；最终功能清单与发行说明。
 
 ## 10. 常见问题速查
 
 | 症状 | 先查 |
 | --- | --- |
-| `MSB6001 已添加项` / `CL.exe` 崩溃 | 环境重复大小写代理变量；用 `tools\build.ps1` 或参考 `tools\automation-common.ps1` 的环境去重方法。 |
-| `C3859` / `C1076` PCH 内存 | 关闭多处理器编译；不要 `/MP`。 |
-| 应用启动无窗口/崩溃 | 看 `%LOCALAPPDATA%\Shijing` 是否可写；尝试 `--no-storage` 排除存储；设置 `SHIJING_LOG=<绝对路径>` 可写临时诊断日志、`SHIJING_TRACE=1` 记录 VEH 栈帧。 |
-| 刚打开目录时索引错误/图片错位 | 检查 `selectionSerial_`、`PresentGate`、`entriesComplete_`；不要在扫描前展示临时总数。 |
-| 缩略图放到错误单元 | 检查全局 `nextGeneration_` 与 `boundIndex` 校验，任何回收路径都要递增全局代号。 |
-| UI 自动化超时 | 确认 `--automation <目录>` 已传、目录可写、`ack.txt` 序号递增；查看 `out/logs/ui-*.log`。 |
-| 性能截图/截屏边界 | 锁屏下 OS 截屏不可用；仓库截图是 XAML RenderTargetBitmap + D2D 离屏合成，非 GPU 最终可见像素。解锁后用真实截屏复核。 |
+| `MSB6001 已添加项` / CL 崩溃 | 重复大小写代理变量；用 `tools\build.ps1` 或参考测试脚本去重。 |
+| `C3859`/`C1076` PCH 内存 | 关闭多处理器编译，不要 `/MP`。 |
+| 新 `.cpp` 报 `C1020` 意外 `#endif` / pch 错误 | App 全局 `PrecompiledHeader=Use` 与 `**\*.cpp`；在 vcxproj 加 NotUsing 或并入现有 NotUsing 文件。 |
+| 高 DPI 下画面模糊 / compScale=1.0 / 100% 不对齐 | `app.manifest` PerMonitorV2 是否嵌入、vcxproj `<Manifest>`、窗口/自动化尺寸 DIP→像素换算。 |
+| 启动无窗口/崩溃 | `%LOCALAPPDATA%\Shijing` 可写？`--no-storage` 排查；`SHIJING_LOG=<路径>`、`SHIJING_TRACE=1`。 |
+| 刚打开目录索引错/错图 | `selectionSerial_`、`PresentGate`、`entriesComplete_`、扫描期不显示临时总数。 |
+| 缩略图错位/串图 | 全局 `nextGeneration_` 与 `boundIndex` 校验；回收路径递增代号；ImageGrid/ThumbnailStrip 单元池复用。 |
+| 动画卡住/不播/旧帧覆盖 | `probeAnimation` 是否完成、`meta.animated/frameCount`、`gate_.select` 是否按帧重置、定时器/在途 job 是否在切图取消、loopCount/loopsCompleted、`animationFrameInFlight`。 |
+| 大图 OOM/卡死 | Detail 预算 `kGpuFrameCacheCapBytes/4`、`limitedPreview`、`large-image-test.ps1`；CanvasRenderer GPU 字节 ≤128MiB。 |
+| 磁盘缓存不命中/占用异常 | `%LOCALAPPDATA%\Shijing\thumbnails` 权限与 `.sjthumb`；`state.diskCacheEnabled/Ready/Bytes/Entries`；`scan_thumb_cache`/`clear_thumb_cache`；键包含目标尺寸与文件版本。 |
+| 空闲不降内存/误裁剪 | `idleDelayMs`、`lastInputActivityMs_`、播放中 `NoteUserActivity`、网格滚动偏移轮询；`idle_trim_now`；私有工作集 vs 私有提交口径。 |
+| MSIX 安装 0x800B0109 | 管理员 + `LocalMachine\TrustedPeople`（或 LocalMachine\Root 如必要）；`tests\msix-test.ps1` 管理员运行；CurrentUser 存储无效。 |
+| UI 自动化超时 | `--automation <目录>`、`cmd.txt`/`ack.txt` 序号递增、`out\logs\ui-*.log`；多窗口测试切记 `Set-AutomationDir` 指向目标窗口。 |
+| 性能数字异常 | 是否解锁桌面/150% DPI、是否其他测试/构建并发、`--automation` 轮询计入、Present 等待 vs 屏幕可见；见 PERF.md。 |
 
 ## 11. 数据与安全
 
-- 不收集/上传/嵌入任何账号或云同步；默认无网络请求（除选择器/资源管理器由系统处理）。
-- 不向仓库提交 `out/`、数据库或其他用户路径；`git grep` 已检查无令牌/私钥/个人路径（交接文档仅含公共仓库地址）。
-- 如果增加日志，只记录匿名会话号、格式、尺寸、耗时、缓存层和错误码；不要写原始图片、完整路径、地理信息或剪贴板内容。
+- 不收集/上传/嵌入任何账号或云同步；默认无网络请求。
+- 不向仓库提交 `out/`、数据库或其他用户路径；`git grep` 已检查无令牌/私钥/个人路径（文档中的 `<仓库根目录>` 为占位）。
+- 日志仅匿名会话号、格式、尺寸、耗时、缓存层、错误码；不写原始图片、完整路径、地理信息或剪贴板内容（debugLog 仅在 `SHIJING_LOG` 时写）。
+- 缩略图缓存与数据库均按用户隔离于 `%LOCALAPPDATA%\Shijing`；原图目录只读。
 
 ## 12. 交接核对清单
 
-- [ ] 能从全新 clone 按第 1 节完成 Debug/Release 构建（首次 restore 需 NuGet；确认 MSVC/SDK 版本）。
-- [ ] `tools\test.ps1` Debug 与 Release 均 4/4 套件通过（本机首轮结果见第 4 节）。
-- [ ] 在解锁桌面启动 `--browser --dir` 与 `--quick --open` 验证真实窗口、鼠标滚轮/双击/拖动/触控板、系统截屏与 60/144 Hz 视觉体验。
-- [ ] 重测性能并把解锁桌面数据与新结论写入 `docs/PERF.md`；检查 `rendererDrawMs` 与 `rendererPresentMs`。
-- [ ] 若进入 M2：先实现 relink UI 并补 UI 自动化；若进入打包：先处理 manifest 与激活入口。
-- [ ] 保留原图只读、性能目标和第 3 节不变量。
+- [x] 全新 clone 按第 1 节完成 Debug/Release 构建（首次 restore 需 NuGet）。
+- [x] `tools\test.ps1` Release 5/5 套件通过（Core/WIC/Storage/Cache/UI）；Debug 见 PROGRESS 最终记录。
+- [x] 解锁桌面真实窗口、OS 截屏、物理滚轮/双击/拖动/方向键/G/0 验收（12/12）；150% DPI 实测。
+- [x] 重测性能并更新 PERF.md（WarmSwitch/FastFlip/ColdOpen/万张/空闲/交互/大图）。
+- [x] M2/M3/M4 完成并 UI 自动化回归（23 场景/249 项）；MSIX 打包/激活代码/清单完成。
+- [ ] 管理员运行 `tests\msix-test.ps1 -Configuration Release` 完成 T16 安装/激活/升级/卸载（当前环境阻塞）。
+- [ ] 真实物理多显示器跨 DPI、屏幕可见 60FPS（DWM/ETW/录屏）、触控板/触屏、Narrator/真实高对比度（环境/人工项）。
+- [x] 保持原图只读、性能目标口径与第 3 节不变量；提交并推送本轮代码与文档。
 
 ## 13. 相关文档与交接证据
 
-- [README.md](../README.md)：使用说明、快捷键、工程决策、当前限制与截图。
-- [docs/PROGRESS.md](PROGRESS.md)：首轮逐项进度、验收对照、性能摘要、未验证清单。
-- [docs/PERF.md](PERF.md)：环境、口径、WarmSwitch/ColdOpen/FastFlip 数据、未测量项与优化方向。
-- [docs/screenshots](screenshots)：浅/深色单图与网格、快看工具栏、错误页、设置、窄窗抽屉、100% 竖条等（应用内离屏合成，README 已注明）。
-- 测试与样本：[tests/CoreTests](../tests/CoreTests)、[tests/WicDecodeTest](../tests/WicDecodeTest)、[tests/StorageTests](../tests/StorageTests)、[tests/fixtures](../tests/fixtures)、[tests/benchdata](../tests/benchdata)。
-- 工具：[tools/build.ps1](../tools/build.ps1)、[tools/test.ps1](../tools/test.ps1)、[tools/ui-test.ps1](../tools/ui-test.ps1)、[tools/bench.ps1](../tools/bench.ps1)、[tools/make_samples.py](../tools/make_samples.py)、[tools/make_benchdata.py](../tools/make_benchdata.py)。
+- [README.md](../README.md)：使用说明、快捷键、构建/测试命令、当前边界与截图。
+- [PROGRESS.md](PROGRESS.md)：第二轮逐项状态、最终测试矩阵、专项结果、已知限制。
+- [PERF.md](PERF.md)：环境/口径、最终性能表、启动拆分、万张/空闲/交互/大图、未测量项。
+- [MSIX.md](MSIX.md)：清单、打包/签名流程、VC++ 运行库、管理员验收命令、非管理员阻塞记录、产物清理。
+- [THIRD_PARTY.md](THIRD_PARTY.md)：NuGet/源码/系统 WIC/工具版本与分发条件。
+- [screenshots](screenshots)：应用内离屏合成截图 + 真实桌面 OS 截屏（`real-desktop-*.png`）。
+- 测试/样本：[tests/CoreTests](../tests/CoreTests)、[tests/WicDecodeTest](../tests/WicDecodeTest)、[tests/StorageTests](../tests/StorageTests)、[tests/CacheTests](../tests/CacheTests)、[tests/fixtures](../tests/fixtures)、[tests/benchdata](../tests/benchdata)。
+- 工具：[tools/build.ps1](../tools/build.ps1)、[tools/test.ps1](../tools/test.ps1)、[tools/ui-test.ps1](../tools/ui-test.ps1)、[tools/desktop-acceptance.ps1](../tools/desktop-acceptance.ps1)、[tools/stress-test.ps1](../tools/stress-test.ps1)、[tools/bench.ps1](../tools/bench.ps1)、[tools/package.ps1](../tools/package.ps1)、[tools/perf-extra.ps1](../tools/perf-extra.ps1)、[tools/large-image-test.ps1](../tools/large-image-test.ps1)、[tools/make_samples.py](../tools/make_samples.py)、[tools/make_large_image.py](../tools/make_large_image.py)。

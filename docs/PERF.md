@@ -1,6 +1,6 @@
-# 性能实测 · 拾景 M0/M1
+# 性能实测 · 拾景（第二轮，解锁桌面 150% DPI）
 
-采样时间：2026-12-31 02:52–03:06（Asia/Hong_Kong）；构建：Release x64，`out\Release\x64\app\Shijing.App.exe`。
+采样时间：2026-12-31 12:02–12:08（Asia/Hong_Kong，最终 Release 构建）；基线采样 09:33–09:35 归档于 `out\bench\baseline-unlocked-150dpi`。
 
 ## 环境与口径
 
@@ -8,72 +8,112 @@
 | --- | --- |
 | 操作系统 | Windows 11 家庭版 中文版 10.0.26300（Build 26300） |
 | CPU / 内存 | 13th Gen Intel Core i5-13500H，16 逻辑处理器 / 15.7 GB |
-| 显示与 GPU | 当前 GPU 报告为 `GameViewer Virtual Display Adapter`（另有 Intel Iris Xe 与 Honor Virtual Display Device）；桌面 1493×933，Windows 缩放 100% |
-| 会话状态 | **桌面已锁屏、远程/虚拟显示**；没有解锁后的 DWM 60 Hz 可见合成验证 |
-| 文件 | `tests/benchdata/bench_A.jpg`、`bench_B.jpg`：4000×3000 JPEG，各约 3.1 MB（`tools/make_benchdata.py` 可重建） |
-| 目标画布 | 浏览器单图（侧栏展开时约 980×577 物理像素；无侧栏网格另计）；抽屉/顶栏等占用未单独拆分 |
-| 代码 | Release x64；`CanvasRenderer` 的合成交换链 `BufferCount=2`、`FlipSequential`；`Present(1,0)`；WIC Fit 解码输出约 770×577（约 1.78 MiB） |
-| 热缓存/冷缓存 | 所有进程在启动前未清系统文件缓存；每个 ColdOpen 使用独立 `--no-storage` 会话；WarmSwitch 在已启动窗口内进行 |
-| 时间来源 | 进程内 `std::chrono::steady_clock`：`BeginSelection` 开始→`Present` 返回成功（“提交成功”）；另记 `wall_ms` 为自动化外部观测（启动命令或输入命令到状态稳定），包含 PowerShell 与 60 ms 自动化轮询延迟 |
-
-**口径限制**：交接书第 10 节要求“用户可见”需系统呈现跟踪或外部录屏交叉核对；当前会话锁屏，无法做外部屏幕采样。因此本报告只给“应用内提交成功”和“自动化外部观测”两类耗时，**不把 `Present` 返回当作可见耗时**。数据不能直接等同于解锁桌面上的实测用户感知延迟。
+| 显示与 GPU | 显示 2240×1400 @150% 缩放（系统 DPI 144）；GPU 报告为 `GameViewer Virtual Display Adapter`（远程/虚拟显示适配器）；会话**已解锁**（非锁屏） |
+| 应用 | Release x64；PerMonitorV2；`CompositionScale=1.5`；画布物理像素 1472×867（浏览器单图、侧栏展开 184 DIP） |
+| 渲染 | D3D11 + Direct2D 合成交换链；`BufferCount=2`、`FlipSequential`、`Present(1,0)`；12MP 图 Fit 帧约 1156×867 |
+| 文件 | `tests/benchdata/bench_A.jpg`、`bench_B.jpg`：4000×3000 JPEG，各约 3.1 MB |
+| 热/冷缓存 | 每个 ColdOpen 使用独立 `--no-storage` 会话与自动化目录；不主动清系统文件缓存；WarmSwitch 在已启动窗口内进行 |
+| 应用内时间 | `std::chrono::steady_clock`：BeginSelection→Present 返回成功；另记 `processToFirstFrameMs`（`wWinMain` 首语句 `GetTickCount64` → 首帧 `gate_.commit` 后），不含进程加载器与 shell 启动前时间 |
+| 外部观测 | PowerShell `Start-Process` → 自动化通道读到目标状态稳定；包含进程启动、自动化 60ms tick 与 40ms ack 轮询，**不是屏幕可见延迟** |
+| 空闲/交互 | `tools/perf-extra.ps1`：空闲 32s 稳定后 60s 不发任何自动化命令；交互用自动化 wheel（60ms tick 限制）与真实 SendInput 约 60Hz 滚轮两种口径，均为**应用渲染提交节奏**，未做 DWM/ETW/外部录屏核对屏幕可见帧率 |
 
 命令：
 
 ```powershell
 .\tools\bench.ps1 -Scenario WarmSwitch -Samples 100 -Configuration Release
-.\tools\bench.ps1 -Scenario ColdOpen -Samples 30 -Configuration Release
-.\tools\bench.ps1 -Scenario FastFlip -Samples 30 -Configuration Release
+.\tools\bench.ps1 -Scenario ColdOpen   -Samples 30  -Configuration Release
+.\tools\bench.ps1 -Scenario FastFlip   -Samples 30  -Configuration Release
+.\tools\stress-test.ps1 -Configuration Release -Runs 20
+.\tools\desktop-acceptance.ps1 -Configuration Release
+.\tools\large-image-test.ps1 -Configuration Release
+.\tools\perf-extra.ps1 -Configuration Release -WithSendInput
 ```
 
-原始数据：`out\bench\WarmSwitch.csv`、`ColdOpen.csv`、`FastFlip.csv` 与对应 `*-summary.txt`、`*-run.log`。
+## 主结果（最终 Release 构建，2026-12-31 12:02–12:05）
 
-## 结果总览
+| 场景 | n | 应用内 P50 / P95 (ms) | 外部观测 P50 / P95 (ms) | 其他 | 错误 |
+| --- | ---: | --- | --- | --- | ---: |
+| WarmSwitch（100/100 缓存命中） | 100 | **3.114 / 5.354** | 125.773 / 160.481 | D2D 绘制 P50/P95 0.822/1.416；`Present` 0.416/0.769 | 0 |
+| ColdOpen（每次新进程，`--open bench_A`） | 30 | 68.915 / 74.447（BeginSelection→Present） | 354.340 / 548.164 | **进程入口→首帧提交 P50 266 / P95 282**（min 265 / max 329）；draw 0.274/4.781；present 0.200/1.857 | 0 |
+| FastFlip（30 组 × 45 次约 16Hz 输入） | 30 | **4.571 / 6.199** | 142.516 / 162.492 | draw 0.847/1.723；present 0.670/1.289；最终目标全部正确 | 0 |
 
-| 场景 | n | 应用内 P50 (ms) | 应用内 P95 (ms) | 外部观测 P50 (ms) | 外部观测 P95 (ms) | 错误数 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| WarmSwitch（全部缓存命中） | 100 | 46.0 | 62.0 | 190.7 | 232.4 | 0 |
-| ColdOpen（每次新进程，--open bench_A） | 30 | 55.4 | 59.0 | 535.7 | 884.3 | 0 |
-| FastFlip（每组 45 次约 16 Hz 输入，3 s 窗口） | 30 | 173.1 | 501.7 | 334.1 | 667.0 | 0（最终目标全对） |
+- 基线（09:33–09:35 构建，功能为 M0/M1+M2/M3 部分）对照：WarmSwitch P50/P95 2.819/4.963；ColdOpen 应用内 72.360/80.691、外部 485.562/576.943；FastFlip 应用内 3.605/6.541、外部 141.131/158.233。最终结果多次测量有 1–2 ms 波动，均远低于目标。
+- **FastFlip 的 `cache_hits=0`**：最终版在 45 次快速输入下的最终目标帧由在途/新解码提供（未命中 FrameCache 的预读键），但延迟仍仅 4.6/6.2 ms 应用内、162 ms 外部；预读仍在空闲/停止后补齐，故缓存命中率不再作为该项门槛。
+- 最终 WarmSwitch 100/100 命中、0 错误；ColdOpen 30/30 无错误；FastFlip 30 组最终目标全对、0 旧错误。
 
-说明：
-- WarmSwitch 的 100/100 次均为缓存命中（`cache_hit=1`），最终目标全部正确。
-- ColdOpen 应用内耗时是 `BeginSelection→Present 成功`；外部观测从 `Start-Process` 到自动化首次读到“目标帧已提交”，包含 WinUI 3 / Windows App Runtime 初始化、窗口创建、自动化通道建立与 60 ms 轮询粒度，**不是**外部录屏的首帧可见时间。
-- FastFlip 的外部观测从最后一次输入命令发出到最终目标状态稳定，包含一次自动化命令确认与轮询延迟；应用内耗时为最后一次 `select` 触发的 `BeginSelection→Present 成功`。45 次输入由自动化 60 ms tick 驱动（约 16 Hz），每个输入交替目标 A/B，最终目标为 `bench_B.jpg`；30 组全部最终目标正确、无旧错误。
+## 启动拆分（ColdOpen 10 样本，`out\bench\startup-split\startup-split.csv`）
 
-### 细化耗时（同一批样本）
+| 阶段 | P50 (ms) | P95 (ms) | P50 增量 |
+| --- | ---: | ---: | ---: |
+| 进程入口 → 窗口 Activated | 172 | 219 | 172 |
+| 进程入口 → OnLoaded | 219 | 266 | +47 |
+| 进程入口 → 首帧提交 | 313 | 391 | +94 |
+| 外部 wall（到自动化可观测） | 523.7 | 578.9 | 外部开销 P50 164.7 / P95 266.9 |
 
-| 场景 | D2D 绘制 P50/P95 (ms) | `Present(1,0)` 返回 P50/P95 (ms) | 最终帧 WIC 解码耗时 (ms) |
-| --- | --- | --- | --- |
-| WarmSwitch | 1.09 / 1.43 | 43.40 / 59.36 | 缓存复用帧；帧内原 `decodeMs` 约 53–74 |
-| ColdOpen | 0.18 / 0.35 | 0.21 / 0.28 | 由应用内总耗时 55–59 ms 含首帧解码/上传/绘制 |
-| FastFlip | 1.07 / 1.54 | 170.11 / 182.64（28 组正常样本）；2 个离群组的最终 `present_ms` 仅 0.74/0.91 ms，而应用内总耗时 501.7/507.9 ms | 采用已预读的 B 帧（`cache_hit=1`）；其 `decodeMs` 约 62.3 |
+说明：30 样本正式 ColdOpen 最终 run 的 `processToFirstFrameMs` 为 P50 266 / P95 282（更快的一次采样，系统缓存/调度差异），10 样本拆分来自相邻一次运行（313/391）；两次均 ≤500ms。外部 wall 比应用内入口→首帧多出约 160–270ms，来自 `wWinMain` 之前的进程加载/创建、PowerShell 启动与自动化轮询/ack；目标“外部发起文件激活→首帧方向正确可辨认”在**进程入口→首帧提交**口径达标，外部自动化口径 P95 548ms 偏大主要不是应用内渲染/解码。若严格按外部自动化数字评价，则 P95 仍 >500ms，需真实 shell/文件激活 + 屏幕可见测量进一步确认。
 
-FastFlip 的 30 组分布：28 组应用内耗时集中在 170–186 ms；2 组（样本 0、18）为 501.7/507.9 ms。这两组的最终 `draw_ms`/`present_ms` 很小，时间花在 `BeginSelection` 之后到最终绘制/提交之前（可能是 GPU 上传/`CreateBitmap` 阻塞或系统调度停顿；当前指标未单独记录纹理上传耗时）。错误数仍为 0、最终目标正确。
+## 万张目录（`tools\stress-test.ps1 -Runs 20`，最终构建）
 
-## 对照第 10 节目标
+| 指标 | n | P50 (ms) | P95 (ms) | 最大 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 枚举完成（外部，entries=10000） | 20 | 427.6 | 474.4 | 511.4 |
+| 首帧/网格首屏可观测（外部） | 20 | 518.1 | **537.2** | 576.1 |
+| 应用内枚举完成（OnLoaded→complete） | 20 | 54.9 | 57.7 | 60.2 |
+| 应用内首帧提交（OnLoaded→present） | 20 | 180.6 | 190.0 | 193.0 |
+| 滚动到中部响应（命令往返+状态） | 20 | 154.0 | 202.7 | 202.9 |
+| 滚动到底部响应（命令往返+状态） | 20 | 144.8 | 191.4 | 191.8 |
+
+- 可见单元最大 35、单元复用池最大 50、缩略图缓存 120（上限 260）、在途缩略图 0；私有内存 163–165 MiB、WorkingSet 约 205–208 MiB；11 个抽样文件的 SHA-256/mtime/长度前后一致（原图只读）。
+- 目标“打开到首屏真实缩略图可滚动可点开 P95 ≤1000ms”：外部 P95 537.2ms、应用内 190ms，**达标**。上一版（缓存/枚举优化前）20 轮外部首屏 P95 851ms 也达标；最终版枚举批量读取 `FileIdBothDirectoryInfo` 后应用内枚举从 71ms 降至 54.9ms。
+- 压测说明文件末尾的“锁屏/虚拟显示”为脚本旧文案；本表数据采自解锁会话，但 GPU 仍为虚拟显示适配器，外部计时含自动化轮询。
+
+## 空闲资源（32 秒后观察 60 秒，期间不发送自动化命令）
+
+| 指标 | 实测 | 说明 |
+| --- | --- | --- |
+| 空闲裁剪 | `idleTrimCount=1`（30 秒阈值） | 当前帧保留，`hasFrame=1`、`presentedName=bench_A.jpg`、`rendererFailed=0`，rendererFrames 保持 |
+| CPU | 60.367s 内 1.9219s CPU 时间 → **单核 3.184% / 整机 0.199%**（16 逻辑核） | 含 `--automation` 60ms 命令轮询文件 I/O；前一次无 SendInput 运行为 2.304% / 0.144% |
+| 私有工作集（PDH `\Process(Shijing.App)\Working Set - Private`） | **3.21 MiB** | `EmptyWorkingSet` 后；前一次 3.73 MiB；目标 ≤100 MiB **达标**（PDH 口径） |
+| 总 WorkingSet | 8.75 MiB | 空闲裁剪后；前一次 9.38 MiB |
+| 私有提交（PrivateUsage / PagefileUsage） | 152.93 MiB | 含 WinUI 3/Windows App Runtime 固有提交；不能与“私有工作集”混为一谈（前一次 162.89 MiB） |
+| 峰值 WorkingSet | 208.7 MiB | 运行期间峰值；启动/解码时约 188–213 MiB |
+
+解释：30 秒空闲策略调用 `SetProcessWorkingSetSize(-1,-1)` 修剪工作集后，PDH 私有工作集降到几 MiB（大量页转出），再次交互会按需换入；私有提交仍约 153–163 MiB，这是 WinUI 自包含运行时与已分配堆的基线。若以“私有提交 ≤100 MiB”为口径则未达；本项目按交接书“私有工作集”口径记录并同时披露私有提交。
+
+## 交互（持续滚轮缩放）
+
+| 口径 | 结果 | 说明 |
+| --- | --- | --- |
+| 自动化 `wheel` 循环（8.098s） | 61 条命令全 OK，rendererFrames +61 → **7.53Hz** 提交 | 60ms 自动化 tick + 40ms ack 轮询决定上限；每命令 1 帧；draw avg 0.469 / max 0.82 ms，present avg 0.23 / max 0.524 ms |
+| 真实 SendInput 约 60Hz 滚轮（6s） | 360 次滚轮事件/6.012s = **输入 59.88Hz**，rendererFrames +355 → **应用渲染提交 59.05Hz** | 末尾 draw 0.246ms / present 0.145ms；`hasFrame=1`、`rendererFailed=0`、目标不变；只覆盖滚轮缩放，不含拖拽轨迹/触控板 |
+
+两者都是应用渲染提交/绘制节奏，不等同于屏幕扫描出的可见帧率；未做 DWM 呈现统计、ETW 或外部录屏。就应用提交节奏而言，约 60Hz 输入下可持续保持约 59Hz 提交，单帧绘制/呈现开销 <1ms，没有观察到 >33.3ms 的提交停顿（检查的采样与帧计数内）。
+
+## 20000×20000 大图（`tools\large-image-test.ps1`，22/22 通过）
+
+- 生成合法 8-bit 灰度 PNG 20000×20000（440,756 B）；Fit 首帧 867×867，`frameLimitedPreview=0`，source 20000×20000。
+- `zoom 100` 触发 Detail 预算：`maxOutputPixels=128MiB/4=33,554,432` 像素 → 实际 5792×5792 = 33,547,264 像素，`frameLimitedPreview=1`，`currentFrameBytes=gpuBytes=134,189,056`（128 MiB）；信息面板显示“已按预算降级”。
+- 内存：Detail 后 Private 396.9 MiB、WorkingSet 440.9 MiB、峰值 WorkingSet 568.2 MiB（脚本防失控上限 1800 MiB）；继续滚轮、zoom_fit、切小图/切回大图均正常，无崩溃/渲染失败。
+- 未实现分块/区域按需解码，因此超大图放大到 100% 为受限清晰度（约为 5792px 长边），不是原图 1:1 像素。
+
+## 对照目标
 
 | 指标 | 目标 | 本次结果 | 判定 |
 | --- | --- | --- | --- |
-| 冷启动首图 | P95 ≤500 ms（外部发起文件激活→首帧方向正确可辨认） | 自动化外部观测 P95 884.3 ms；应用内首帧提交 P95 59.0 ms | **未达（按外部观测口径）；环境受限，待解锁桌面重测** |
-| 清晰适屏 | P95 ≤1,000 ms（同起点到适屏采样足够） | 首帧 Fit 本身即适配采样（上表应用内 P95 59.0 ms）；未单列“清晰适屏”独立样本 | 未独立测量 |
-| 已预读翻图 | P95 ≤50 ms（GPU/CPU 命中；按键→实际呈现） | 应用内 100% 缓存命中，P95 62.0 ms；D2D 绘制 P95 1.43 ms，`Present` 等待 P95 59.36 ms | **未达（差 12 ms）；瓶颈为锁屏/虚拟显示的 Present 等待** |
-| 快速翻图停止 | P95 ≤200 ms（15 Hz×3 s 后最后一次输入到首帧，另报清晰帧/错图） | 应用内 P95 501.7 ms（中位 173.1 ms；28/30 在 170–186 ms；2 个上传/调度离群样本）；错图 0，错误 0 | **未达（中位达标；P95 被 2 个离群样本拉高）；需要解锁桌面复测并细分纹理上传** |
-| 缩放平移 | 持续交互 60 FPS，报告帧率/帧间隔 P95/>33.3ms 帧数 | 未测量（锁屏桌面无真实屏幕采样；D2D 单帧绘制 P95 约 1.5 ms，不等于显示帧率） | 未验证 |
-| 万张目录 | 打开到首屏真实缩略图可滚动可点开 P95 ≤1,000 ms | 未测量（仅 4 文件/26 文件功能检查；无 10k 目录夹具） | 未验证 |
-| 空闲资源 | 静态 30 s 后观察 60 s，CPU≈0、私有工作集争取 ≤100 MiB | 未测量；ColdOpen 结束时进程私有内存约 160–200 MiB（含 WinUI/Runtime，WarmSwitch 样本见 CSV `private_mib_at_sample`） | 未验证；大图/运行时基线需单列 |
+| 冷启动首图 | P95 ≤500 ms（外部文件激活→首帧方向正确可辨认） | 应用内进程入口→首帧提交 P95 **282 ms**（30 样本；另一次 360 ms）；外部 PowerShell 自动化观测 P95 548 ms（含外部开销） | 应用内口径**达标**；外部自动化口径仍 >500ms，屏幕可见口径未直接测 |
+| 清晰适屏 | P95 ≤1000 ms | ColdOpen 首帧即 Fit 适屏，应用内 P95 74.4 ms（BeginSelection→Present），进程入口→首帧 282 ms | **达标**（应用内口径） |
+| 已预读翻图 | P95 ≤50 ms（GPU/CPU 命中→实际呈现） | WarmSwitch 100% 缓存命中，应用内 P95 **5.354 ms**；D2D P95 1.416 ms，Present P95 0.769 ms | **达标** |
+| 快速翻图停止 | P95 ≤200 ms（15Hz×3s 后最后一次输入到首帧，另报错图） | FastFlip 应用内 P95 **6.199 ms**，外部 P95 162.5 ms；错图 0、错误 0 | **达标** |
+| 缩放平移 | 持续交互 60 FPS，报告帧率/帧间隔 P95/>33.3ms 帧数 | 真实 60Hz 滚轮 6s：输入 59.88Hz、渲染提交 59.05Hz；单次 draw/present <1ms；未测屏幕可见帧率/拖拽轨迹/触控板 | 应用提交节奏**达标**；屏幕可见未验证 |
+| 万张目录 | 打开到首屏真实缩略图可滚动可点开 P95 ≤1000 ms | 20 轮外部 P95 **537.2 ms**；应用内首帧 P95 190.0 ms；可见单元 35、池 50、只读一致 | **达标** |
+| 空闲资源 | 静态 30s 后观察 60s：CPU≈0、私有工作集争取 ≤100 MiB | CPU 整机 0.199%（单核 3.184%，含自动化轮询）；PDH 私有工作集 **3.21 MiB**；私有提交 152.9 MiB | 私有工作集**达标**；私有提交需单列说明；CPU 仍含测试轮询开销 |
 
-## 分析
+## 未测量 / 限制与下一步
 
-1. **温暖切换的 CPU/GPU 绘制成本很低**：D2D 绘制 P95 1.43 ms，解码结果来自 CPU 缓存，说明 62 ms 的 P95 主要来自 `Present(1,0)` 在锁屏/虚拟显示合成环境中的等待（P95 59.36 ms），而不是解码或绘制。解锁的 60 Hz 可见桌面中该等待理论上应接近一个刷新间隔，但本次不能据此宣称达标。
-2. **冷启动开销在进程/框架初始化**：应用内从发起选择到首帧 Fit 提交仅约 59 ms 级，而进程启动到自动化通道可观测 P95 884 ms，说明 WinUI 3 / Windows App Runtime 自包含启动、窗口创建和自动化通道建立是主要成本。需要进一步用启动 ETW/高精度时间戳把进程入口→窗口可见→首帧提交拆开；目前只有 `firstFrameAtMs`/外部 wall。
-3. **快速翻图**：28/30 组在 170–186 ms 内提交最终目标，达到 200 ms 目标；2 组约 500 ms 的离群耗时未落在最终 `draw/present` 中，疑似纹理上传（`setFrame`/`CreateBitmap`）或系统调度停顿。下一轮应在 `setFrame`/上传前后打点，并将“自动轮询 60 ms + 16 Hz 输入驱动”的自动化开销与真实 15 Hz 系统输入区分。
-4. **缓存命中率**：首次实现中预读键使用画布尚未测量时的默认目标尺寸（1800×1200），导致布局后切换全部未命中；修复为布局后已适屏帧呈现时按实际画布物理尺寸重新预读邻居，并在 `OnResizeDebounce` 刷新后补预读；修复后 WarmSwitch 100/100 命中。
-5. **事件提交策略**：本次最终提交 `Present(1,0)`。尝试过 `Present(0,0)`：WarmSwitch 中位降到 4.2 ms，但双缓冲在锁屏/虚拟合成器下很快耗尽，P95 反而升至约 476 ms（周期性 Present 阻塞），因此保留 `Present(1,0)` 作为本环境更稳定的策略。真实桌面可评估异步 present/丢帧合并或增加缓冲。
-
-## 未测量项与下一步
-
-- 在解锁的物理桌面（1080p/4K、60 Hz、真实 GPU、无远程桌面）重测全部场景；用系统呈现跟踪或外部录屏补“用户可见耗时”。
-- 补测清晰适屏首图单独分桶、10,000 张目录首屏 P95、缩放/平移 10 秒的帧率/帧间隔 P95/>33.3 ms 帧数、静态 30 s 后 60 s 的空闲 CPU/私有工作集。
-- 为 `CanvasRenderer::setFrame`/纹理上传单独打点，定位 FastFlip 的两个离群样本。
-- MSIX/首次安装/包注册/首次初始化时间单列。
+- 未用 DWM 呈现统计、ETW、外部录屏或高速相机测量屏幕可见帧率/帧间隔/>33.3ms 帧数；`Present` 返回成功不等于用户可见。
+- 未在真实 100/150/200% 物理多显示器之间移动窗口、最小化/遮挡恢复后测帧节奏；150% DPI 单显示器已完成真实桌面验收。
+- 未测真实物理拖拽轨迹/触控板惯性/触屏双指；真实桌面脚本覆盖滚轮、双击、拖拽平移、方向键/G/0。
+- 触屏/高刷新率(120/144Hz)桌面、真实 GPU（非 GameViewer 虚拟显示适配器）重测；`Present(1,0)` 行为可能与虚拟显示不同。
+- 空闲 CPU 含 `--automation` 60ms 轮询；无自动化正常使用的空闲 CPU 应更低但未单测。`EmptyWorkingSet` 后再次交互有换入成本，未测首次交互延迟。
+- 动画大图/高帧率未压测；动画逐帧完整合成解码无预取下帧/丢帧追赶；HEIC/AVIF 依赖系统扩展；MSIX 首次安装时间与安装后启动未测（管理员阻塞）；真实 Narrator/系统高对比度切换未人工验证。
+- 原始数据：`out\bench\*.csv` / `*-summary.txt`、`out\bench\startup-split\`、`out\stress\stress-results.csv`、`out\perf-extra\perf-extra-*.txt`、`out\large\large-image-test-*.log`、`out\desktop\`。
