@@ -59,6 +59,9 @@ void MainWindow::CenterPhysical(double& px, double& py) const {
 void MainWindow::OnCanvasWheel(const IInspectable&, PointerRoutedEventArgs const& e) {
     if (!CanInteractWithFrame() || !renderer_.hasFrame()) return;
     NoteUserActivity();
+    lastInputWasKeyboard_ = false;
+    StopZoomAnimation();
+    CloseZoomMenu();
     auto pt = e.GetCurrentPoint(canvasInput_);
     auto props = pt.Properties();
     if (props.IsHorizontalMouseWheel()) return;
@@ -67,8 +70,10 @@ void MainWindow::OnCanvasWheel(const IInspectable&, PointerRoutedEventArgs const
     double px = 0, py = 0;
     if (!CanvasToPhysical(pt.Position(), px, py)) return;
     const double clamped = std::clamp(static_cast<double>(delta), -960.0, 960.0);
-    double factor = std::pow(1.15, clamped / 120.0);
+    const double step = wheelModeSetting_ == L"fine" ? 0.5 : 1.0;
+    double factor = std::pow(1.15, (clamped / 120.0) * step);
     ZoomBy(factor, px, py);
+    ShowZoomHud();
     if (QuickLook()) ShowQuickBar(false);
     e.Handled(true);
 }
@@ -76,6 +81,7 @@ void MainWindow::OnCanvasWheel(const IInspectable&, PointerRoutedEventArgs const
 void MainWindow::ZoomBy(double factor, double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage() || factor <= 0.0) return;
     NoteUserActivity();
+    StopZoomAnimation();
     if (detailFailed_) { detailFailed_ = false; }
     viewport_.zoomBy(factor, px, py);
     if (std::abs(viewport_.scale() - 1.0) < 0.004) viewport_.snapAt100();
@@ -89,6 +95,7 @@ void MainWindow::ZoomBy(double factor, double px, double py) {
 void MainWindow::ZoomTo(double scale, double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage()) return;
     NoteUserActivity();
+    StopZoomAnimation();
     if (detailFailed_) detailFailed_ = false;
     viewport_.zoomTo(scale, px, py);
     if (std::abs(viewport_.scale() - 1.0) < 0.004) viewport_.snapAt100();
@@ -102,6 +109,7 @@ void MainWindow::ZoomTo(double scale, double px, double py) {
 void MainWindow::ResetFit() {
     if (closed_ || gridMode_ || !hasCurrentFrame_ || loadingTarget_ || rendererFailed_ || !viewport_.hasImage()) return;
     NoteUserActivity();
+    StopZoomAnimation();
     viewport_.fit();
     RenderCanvasNow();
     UpdateZoomUi();
@@ -113,17 +121,24 @@ void MainWindow::ToggleActualAt(double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage()) return;
     NoteUserActivity();
     if (!viewport_.fitMode() && viewport_.at100()) {
-        ResetFit();
+        AnimateZoomTo(viewport_.fitFactor(), px, py, true);
     } else {
-        ZoomTo(1.0, px, py);
+        AnimateZoomTo(1.0, px, py, false);
     }
 }
 
 void MainWindow::OnCanvasPointerPressed(const IInspectable&, PointerRoutedEventArgs const& e) {
     if (!CanInteractWithFrame()) return;
     NoteUserActivity();
+    lastInputWasKeyboard_ = false;
+    StopZoomAnimation();
+    CloseZoomMenu();
     const auto pt = e.GetCurrentPoint(canvasInput_);
     const auto pos = pt.Position();
+    const auto props = pt.Properties();
+    if (props.IsXButton1Pressed()) { StepNavigation(shijing::NavKey::Previous, false); e.Handled(true); return; }
+    if (props.IsXButton2Pressed()) { StepNavigation(shijing::NavKey::Next, false); e.Handled(true); return; }
+    if (props.IsMiddleButtonPressed()) { ResetFit(); e.Handled(true); return; }
     const auto type = e.Pointer().PointerDeviceType();
     if (type == winrt::Microsoft::UI::Input::PointerDeviceType::Touch) {
         touchTracking_ = true;
@@ -139,23 +154,34 @@ void MainWindow::OnCanvasPointerPressed(const IInspectable&, PointerRoutedEventA
         }
         return;
     }
-    if (!pt.Properties().IsLeftButtonPressed()) return;
-    if (!viewport_.canPan()) return;
+    if (!props.IsLeftButtonPressed()) return;
     if (!viewport_.hasImage()) return;
-    dragging_ = true;
-    dragPointerId_ = e.Pointer().PointerId();
-    double px = 0, py = 0;
-    if (CanvasToPhysical(pos, px, py)) { lastPointerX_ = px; lastPointerY_ = py; }
-    canvasInput_.CapturePointer(e.Pointer());
-    e.Handled(true);
+    pressActive_ = true;
+    pressMoved_ = false;
+    pressIsMouse_ = true;
+    pressStartDip_ = pos;
+    if (viewport_.canPan()) {
+        dragging_ = true;
+        dragPointerId_ = e.Pointer().PointerId();
+        double px = 0, py = 0;
+        if (CanvasToPhysical(pos, px, py)) { lastPointerX_ = px; lastPointerY_ = py; }
+        canvasInput_.CapturePointer(e.Pointer());
+        e.Handled(true);
+    }
 }
 
 void MainWindow::OnCanvasPointerMoved(const IInspectable&, PointerRoutedEventArgs const& e) {
-    if (QuickLook()) ShowQuickBar(false);
+    {
+        const auto posDip = e.GetCurrentPoint(canvasInput_).Position();
+        HandleViewerPointerMove(posDip.X, posDip.Y);
+    }
     if (dragging_ && e.Pointer().PointerId() == dragPointerId_) {
         if (!CanInteractWithFrame()) { dragging_ = false; return; }
         NoteUserActivity();
         const auto pt = e.GetCurrentPoint(canvasInput_);
+        const double ddx = pt.Position().X - pressStartDip_.X;
+        const double ddy = pt.Position().Y - pressStartDip_.Y;
+        if (std::abs(ddx) + std::abs(ddy) > 3.0) pressMoved_ = true;
         double px = 0, py = 0;
         if (CanvasToPhysical(pt.Position(), px, py)) {
             const double dx = px - lastPointerX_;
@@ -188,13 +214,39 @@ void MainWindow::OnCanvasPointerReleased(const IInspectable&, PointerRoutedEvent
         const double dy = pos.Y - touchStart_.Y;
         if (!viewport_.canPan() && std::abs(dx) > 40.0 && std::abs(dx) > std::abs(dy) * 1.5) {
             StepNavigation(dx < 0 ? shijing::NavKey::Next : shijing::NavKey::Previous, false);
+        } else if (std::abs(dx) + std::abs(dy) < 6.0) {
+            if (chromeVisible_) { chromeVisible_ = false; UpdateChromeState(false, true); }
+            else WakeChrome(true);
         }
     }
+    if (pressActive_ && pressIsMouse_ && pid == dragPointerId_) {
+        // 平移拖动已由上方清理；只有无位移的单击才切换辅助界面显隐。
+    }
+    if (pressActive_ && pressIsMouse_ && !pressMoved_) {
+        pressActive_ = false;
+        pressIsMouse_ = false;
+        if (QuickLook()) {
+            if (quickBarShown_) HideQuickBar(); else ShowQuickBar(false);
+        } else if (chromeVisible_ && !ChromeInteractionHold()) {
+            chromeVisible_ = false;
+            UpdateChromeState(false, true);
+        } else {
+            WakeChrome(true);
+        }
+        e.Handled(true);
+    } else {
+        pressActive_ = false;
+        pressIsMouse_ = false;
+    }
+    if (chromeVisible_ && !ChromeInteractionHold() && !gridMode_ && !QuickLook() && !transitionActive_) ScheduleChromeHide();
 }
 
 void MainWindow::OnCanvasPointerCanceled(const IInspectable&, PointerRoutedEventArgs const&) {
     dragging_ = false;
     touchTracking_ = false;
+    pressActive_ = false;
+    pressMoved_ = false;
+    pressIsMouse_ = false;
 }
 
 void MainWindow::OnCanvasDoubleTapped(const IInspectable&, DoubleTappedRoutedEventArgs const& e) {
@@ -223,40 +275,63 @@ void MainWindow::SetGridMode(bool grid) {
     if (grid && !entriesComplete_) { ShowToast(L"正在读取文件夹，请稍候…"); return; }
     if (grid && currentDir_.empty()) { ShowToast(L"先打开一个文件夹，再使用网格浏览"); return; }
     NoteUserActivity();
-    gridMode_ = grid;
-    if (gridMode_) {
+    if (transitionActive_) {
+        // 动画进行中立即中断；后续按新目标模式继续，不排队播放。
+        CancelTransitionStoryboard();
+        transitionActive_ = false;
+        transitionOpening_ = false;
+        gridFadingForOpen_ = false;
+        transitionCanvas_.Visibility(Visibility::Collapsed);
+        transitionPhoto_.Opacity(0);
+        gridHost_.Opacity(1);
+        sidebarHost_.Opacity(1);
+        chromeVisible_ = true;
+    }
+    if (grid) {
+        const bool canTransition = !QuickLook() && allowOpenTransition(motionProfile_) && !suppressTransition_ &&
+            hasCurrentFrame_ && renderer_.hasFrame() && !presentedIsError_ && viewport_.fitMode() && !rendererFailed_;
+        gridMode_ = true;
+        pendingCloseTransition_ = canTransition;
         dragging_ = false;
         touchTracking_ = false;
-        gridFocus_ = selectedIndex_ >= 0 ? selectedIndex_ : (entries_.empty() ? -1 : 0);
+        pressActive_ = false;
+        gridFocus_ = selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(entries_.size()) ? selectedIndex_ : (entries_.empty() ? -1 : 0);
         if (quickBar_) quickBar_.Visibility(Visibility::Collapsed);
         quickBarShown_ = false;
-        ResetAnimationState(); // 进入网格：停止定时器/在途动画 job 并清空动画状态
+        filmstripQuickForced_ = false;
+        CloseZoomMenu();
+        CancelFlipAnimations();
+        ResetAnimationState();
         RefreshListWidgets();
-    }
-    UpdateAllUi();
-    if (!gridMode_ && selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(entries_.size())) {
-        // 离开网格回到单图：按当前项重新初始化解码/动画（进入网格时动画状态已清空）。
-        BeginSelection(entries_[static_cast<std::size_t>(selectedIndex_)], selectedIndex_);
-    }
-    if (gridMode_) {
+        UpdateAllUi();
+        if (canTransition) {
+            if (gridHost_) gridHost_.Opacity(0);
+            if (sidebarHost_ && sidebarHost_.Visibility() == Visibility::Visible) sidebarHost_.Opacity(0);
+        }
         auto weak = get_weak();
         dispatcher_.TryEnqueue([weak]() {
             if (auto self = weak.get()) {
-                self->grid_.relayout();
-                self->grid_.setCurrent(self->gridFocus_, false);
-                self->grid_.focusCurrent();
+                if (self->pendingCloseTransition_) {
+                    self->StartCloseToGrid();
+                } else {
+                    self->grid_.relayout();
+                    self->grid_.setCurrent(self->gridFocus_, false);
+                    self->grid_.focusCurrent();
+                    if (self->gridHost_) self->gridHost_.Opacity(1);
+                    if (self->sidebarHost_) self->sidebarHost_.Opacity(1);
+                }
             }
         });
     } else {
-        auto weak = get_weak();
-        dispatcher_.TryEnqueue([weak]() {
-            if (auto self = weak.get()) {
-                self->OnCanvasMetricsChanged();
-                self->RenderCanvasNow();
-                self->FocusMain();
-                if (self->QuickLook()) { self->ShowQuickBar(false); self->ScheduleQuickBarHide(); }
-            }
-        });
+        const int idx = (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(entries_.size())) ? selectedIndex_
+            : (gridFocus_ >= 0 && gridFocus_ < static_cast<int>(entries_.size()) ? gridFocus_ : -1);
+        if (idx >= 0) {
+            // 回单图：优先从当前缩略图原位展开；不等待异步结果，不阻塞切换。
+            StartOpenFromGrid(idx);
+        } else {
+            gridMode_ = false;
+            UpdateAllUi();
+        }
     }
     NextOperationMs();
     SaveProgressNow();
@@ -265,21 +340,9 @@ void MainWindow::SetGridMode(bool grid) {
 void MainWindow::OnGridOpen(int index) {
     if (index < 0 || index >= static_cast<int>(entries_.size())) return;
     NoteUserActivity();
-    const bool same = (index == selectedIndex_);
-    gridFocus_ = index;
-    gridMode_ = false;
-    UpdateAllUi();
-    if (same) {
-        BeginSelection(entries_[index], index);
-        auto weak = get_weak();
-        dispatcher_.TryEnqueue([weak]() {
-            if (auto self = weak.get()) { self->OnCanvasMetricsChanged(); self->RenderCanvasNow(); self->FocusMain(); }
-        });
-        NextOperationMs();
-        SaveProgressNow();
-    } else {
-        SelectIndex(index, true);
-    }
+    StartOpenFromGrid(index);
+    NextOperationMs();
+    SaveProgressNow();
 }
 
 void MainWindow::RebuildGridEntries() {
@@ -313,6 +376,7 @@ void MainWindow::MoveGridFocus(shijing::NavKey key, bool vertical) {
     grid_.setCurrent(next, true);
     grid_.focusCurrent();
     UpdateInfoPanel();
+    if (infoVisible_) SchedulePhotoMetadata();
 }
 
 void MainWindow::SetSort(shijing::SortSpec spec) {
@@ -470,6 +534,7 @@ void MainWindow::FocusMain() {
 
 void MainWindow::OnPreviewKeyDown(const IInspectable&, KeyRoutedEventArgs const& e) {
     if (closed_) return;
+    lastInputWasKeyboard_ = true;
     const auto key = e.Key();
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -487,7 +552,13 @@ void MainWindow::OnPreviewKeyDown(const IInspectable&, KeyRoutedEventArgs const&
 bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bool shift, bool alt) {
     if (closed_) return false;
     NoteUserActivity();
-    auto consume = [&]() { if (QuickLook() && key != winrt::Windows::System::VirtualKey::Escape) ShowQuickBar(false); return true; };
+    lastInputWasKeyboard_ = true;
+    auto consume = [&]() {
+        if (key == winrt::Windows::System::VirtualKey::Escape) return true;
+        if (QuickLook()) ShowQuickBar(false);
+        else if (!gridMode_) WakeChrome(false);
+        return true;
+    };
 
     // Tab/Shift+Tab：对话框内只在对话框控件之间循环（不逃逸到主界面）；主界面走 XAML 焦点引擎。
     if (key == winrt::Windows::System::VirtualKey::Tab) {
@@ -512,6 +583,7 @@ bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bo
         ToggleFavoriteCurrent();
         return consume();
     }
+    if (ctrl && !alt && static_cast<int>(key) == 0xBC) { OpenSettings(); return consume(); }
     if (key == winrt::Windows::System::VirtualKey::F5) { OnRefreshCommand(); return consume(); }
     if (key == winrt::Windows::System::VirtualKey::F11) { ToggleFullscreen(); return consume(); }
     if (key == winrt::Windows::System::VirtualKey::Escape) { HandleEscape(); return true; }
@@ -519,6 +591,17 @@ bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bo
 
     if (key == winrt::Windows::System::VirtualKey::G) { ToggleGrid(); return consume(); }
     if (key == winrt::Windows::System::VirtualKey::I) { ToggleInfo(); return consume(); }
+    if (key == winrt::Windows::System::VirtualKey::B) {
+        if (!gridMode_) { ToggleFilmstrip(); return consume(); }
+        return false;
+    }
+    if (key == winrt::Windows::System::VirtualKey::H) {
+        if (gridMode_) return false;
+        if (QuickLook()) { if (quickBarShown_) HideQuickBar(); else ShowQuickBar(false); return true; }
+        if (chromeVisible_) { chromeVisible_ = false; UpdateChromeState(false, true); }
+        else { WakeChrome(true); }
+        return true;
+    }
 
     if (gridMode_) {
         switch (key) {
@@ -562,11 +645,27 @@ bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bo
 
 
 void MainWindow::HandleEscape() {
+    if (zoomMenuOpen_) { CloseZoomMenu(); return; }
     if (infoVisible_) { ToggleInfo(); return; }
     if (fullscreen_) { ExitFullscreen(); return; }
+    if (transitionActive_) {
+        if (transitionOpening_) {
+            // 展开途中返回：中断覆盖层并直接恢复网格，不排队播放完整收拢动画。
+            AbortTransition();
+            suppressTransition_ = true;
+            SetGridMode(true);
+            suppressTransition_ = false;
+        } else {
+            // 收拢途中再次按 Esc：直接完成收拢。
+            transitionStoryboardDone_ = true;
+            CompleteTransition(false);
+        }
+        return;
+    }
     if (gridMode_) { SetGridMode(false); return; }
     if (QuickLook()) { Close(); return; }
     if (hasCurrentFrame_ && !viewport_.fitMode() && rendererAttached_ && !rendererFailed_) { ResetFit(); return; }
+    if (openedFromGallery_ && hasCurrentFrame_) { SetGridMode(true); return; }
 }
 
 // ============================================================ 选择器与拖放
@@ -651,12 +750,14 @@ void MainWindow::OnDragOver(const IInspectable&, DragEventArgs const& e) {
         if (e.DataView().Contains(winrt::Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) {
             e.AcceptedOperation(winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation::Copy);
             e.Handled(true);
+            ShowDropOverlay(true, L"松开以打开", L"图片 · 多文件 · 文件夹");
         }
     } catch (...) {}
 }
 
 void MainWindow::OnDrop(const IInspectable&, DragEventArgs const& e) {
     try {
+        ShowDropOverlay(false, L"", L"");
         if (!e.DataView().Contains(winrt::Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) return;
         auto deferral = e.GetDeferral();
         auto weak = get_weak();
@@ -677,6 +778,7 @@ void MainWindow::OnDrop(const IInspectable&, DragEventArgs const& e) {
 }
 
 void MainWindow::HandleDroppedItems(const std::vector<ws::IStorageItem>& items) {
+    ShowDropOverlay(false, L"", L"");
     std::vector<std::wstring> files;
     std::vector<std::wstring> folders;
     for (const auto& item : items) {
@@ -754,19 +856,32 @@ void MainWindow::ToggleFullscreen() {
 
 void MainWindow::ToggleInfo() {
     NoteUserActivity();
-    infoVisible_ = !infoVisible_;
-    if (infoPanel_) infoPanel_.Visibility(infoVisible_ ? Visibility::Visible : Visibility::Collapsed);
-    if (infoVisible_) UpdateInfoPanel();
+    const bool show = !infoVisible_;
+    infoVisible_ = show;
+    if (infoPanel_) {
+        if (show) {
+            UpdateInfoPanel();
+            if (infoTransform_) infoTransform_.TranslateX(28);
+            AnimateShowPanel(infoPanel_, true, true, false, shijing::ui::fluid::durationMs(250, motionProfile_), infoStoryboard_, 28.0);
+            SchedulePhotoMetadata();
+        } else {
+            AnimateShowPanel(infoPanel_, false, true, false, shijing::ui::fluid::durationMs(210, motionProfile_), infoStoryboard_, 28.0);
+        }
+    }
     if (QuickLook()) ShowQuickBar(false);
 }
 
-void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
+void MainWindow::ShowMoreMenu(const FrameworkElement& anchor, std::optional<Point> at) {
     if (!anchor) return;
     NoteUserActivity();
     MenuFlyout flyout;
     moreFlyout_ = flyout;
     moreMenuOpen_ = true;
-    flyout.Closed([this](auto&&, auto&&) { moreMenuOpen_ = false; });
+    flyout.Closed([this](auto&&, auto&&) {
+        moreMenuOpen_ = false;
+        if (QuickLook()) ScheduleQuickBarHide();
+        else if (!gridMode_) WakeChrome(false);
+    });
     auto openImage = makeMenuItem(L"打开图片…", L"\uE8E5");
     openImage.Click([this](auto&&, auto&&) { OpenImagePicker(); });
     flyout.Items().Append(openImage);
@@ -789,6 +904,31 @@ void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
     auto gridItem = makeMenuItem(gridMode_ ? L"单图视图" : L"网格视图", gridMode_ ? L"\uE8B9" : L"\uE80A");
     gridItem.Click([this](auto&&, auto&&) { SetGridMode(!gridMode_); });
     flyout.Items().Append(gridItem);
+    if (gridMode_) {
+        const auto addStyle = [&](const wchar_t* label, int style, const wchar_t* key) {
+            auto item = makeMenuItem(label);
+            const bool active = (key == L"aspect" && gridStyleSetting_ == L"aspect") || (key == L"file" && gridStyleSetting_ == L"file") || (key == L"immersive" && gridStyleSetting_ == L"immersive");
+            if (active) item.Icon(makeGlyphIcon(L"\uE73E", 14, L"fg:accent"));
+            item.Click([this, style](auto&&, auto&&) { SetGridViewStyle(style, true); });
+            flyout.Items().Append(item);
+        };
+        auto sortHeader = makeMenuItem(L"网格样式");
+        sortHeader.IsEnabled(false);
+        flyout.Items().Append(sortHeader);
+        addStyle(L"沉浸网格", 0, L"immersive");
+        addStyle(L"原始比例", 1, L"aspect");
+        addStyle(L"文件模式", 2, L"file");
+    }
+    if (!gridMode_ && !QuickLook()) {
+        auto filmItem = makeMenuItem(L"显示 / 隐藏胶片带 (B)", L"\uE8A1");
+        filmItem.Click([this](auto&&, auto&&) { ToggleFilmstrip(); });
+        flyout.Items().Append(filmItem);
+    }
+    if (QuickLook()) {
+        auto galleryItem = makeMenuItem(L"在图库中打开", L"\uE80A");
+        galleryItem.Click([this](auto&&, auto&&) { EnterGalleryFromQuickLook(); });
+        flyout.Items().Append(galleryItem);
+    }
     flyout.Items().Append(MenuFlyoutSeparator{});
     if (animated_ && animationLoaded_) {
         auto animItem = makeMenuItem(animationPlaying_ ? L"暂停动画" : L"播放动画", animationPlaying_ ? L"\uE769" : L"\uE768");
@@ -820,6 +960,7 @@ void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
         close.Click([this](auto&&, auto&&) { Close(); });
         flyout.Items().Append(close);
     }
-    flyout.ShowAt(anchor);
+    if (at.has_value()) flyout.ShowAt(anchor, *at);
+    else flyout.ShowAt(anchor);
     if (QuickLook() && quickBarTimer_) quickBarTimer_.Stop();
 }

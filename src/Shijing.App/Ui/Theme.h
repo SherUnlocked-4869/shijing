@@ -33,6 +33,12 @@ struct Palette {
     Color shadow;
     Color white;
     Color black;
+    // 流光设计系统扩展：玻璃描边/按压高光、强调色柔和底、是否启用透明材质（高对比度/关闭透明效果时降级实体）。
+    Color glassStroke;
+    Color glassHover;
+    Color accentSoft;
+    Color shadowSoft;
+    bool glassEnabled = true;
 };
 
 Color argb(std::uint32_t value);
@@ -44,6 +50,8 @@ Palette paletteFor(bool dark);
 // 高对比度调色板：黑底/白字/高亮色。useSystemColors=true 时取系统高对比度颜色（GetSysColor），
 // false 时使用固定的高对比黑底配色（用于测试模拟）。
 Palette highContrastPalette(bool useSystemColors);
+// 玻璃材质画刷：tier 0=轻透玻璃、1=柔雾玻璃、2=实体面板；不支持/降级时返回半透明/实体纯色。
+winrt::Microsoft::UI::Xaml::Media::Brush makeGlassBrush(const Palette& palette, int tier);
 
 // Tag 形如 "bg:card|bd:subtle|fg:primary"，递归应用到整棵可视树。
 void setRole(const DependencyObject& element, const wchar_t* role);

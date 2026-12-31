@@ -117,3 +117,26 @@
 - 空闲 CPU 含 `--automation` 60ms 轮询；无自动化正常使用的空闲 CPU 应更低但未单测。`EmptyWorkingSet` 后再次交互有换入成本，未测首次交互延迟。
 - 动画大图/高帧率未压测；动画逐帧完整合成解码无预取下帧/丢帧追赶；HEIC/AVIF 依赖系统扩展；MSIX 首次安装时间与安装后启动未测（管理员阻塞）；真实 Narrator/系统高对比度切换未人工验证。
 - 原始数据：`out\bench\*.csv` / `*-summary.txt`、`out\bench\startup-split\`、`out\stress\stress-results.csv`、`out\perf-extra\perf-extra-*.txt`、`out\large\large-image-test-*.log`、`out\desktop\`。
+
+---
+
+## 第三轮「流光」UI/UX 重构性能对照（2026-12-31 17:01–17:11，Release x64）
+
+测试条件：同一机器（Windows 11 26300、16 逻辑核、15.7 GB、GameViewer 虚拟显示适配器、桌面已解锁）；`tests/benchdata/bench_A.jpg` / `bench_B.jpg`（4000×3000 JPEG）；每场景均 0 错误、0 错图。WarmSwitch/ColdOpen 报告 DPI=150%，本轮两次 FastFlip 运行摘要报告 DPI=100%（其余环境相同；请以此口径差异解读 FastFlip 的微小变化）。
+
+| 场景 | 指标 | 第二轮/本轮改动前基线 | 流光重构后（最终） | 目标 | 判定 |
+| --- | --- | --- | --- | --- | --- |
+| WarmSwitch（100 样本） | 应用内 P50 / P95 | 3.045 / 5.302 ms（本轮改动前实测；第二轮记录 3.114 / 5.354） | **3.514 / 6.584 ms** | P95 ≤ 50 ms | 达标 |
+| WarmSwitch | 外部观测 P50 / P95 | 123.48 / 157.635 ms | **125.272 / 156.361 ms** | — | 持平 |
+| WarmSwitch | D2D 绘制 P50/P95；Present P50/P95 | 0.757/1.323；0.458/1.010 ms | **0.498/0.899；0.518/1.265 ms** | — | 无劣化 |
+| FastFlip（30 组 × 45 次约 16Hz 输入） | 应用内 P50 / P95 | 第二轮记录 4.571 / 6.199 ms | **3.922 / 6.665 ms**（两次 6.665 / 8.734） | P95 ≤ 200 ms | 达标 |
+| FastFlip | 外部观测 P50 / P95 | 第二轮记录 142.516 / 162.492 ms | **143.659 / 160.586 ms** | P95 ≤ 200 ms | 达标 |
+| ColdOpen（30 样本） | 应用内 BeginSelection→Present P50 / P95 | 68.915 / 74.447 ms | 首测 **93.519 / 130.922 ms**；启动调色板复用优化后 **79.967 / 92.371 ms** | — | 略慢但远低于单次目标 |
+| ColdOpen | 进程入口→首帧提交 P50 / P95 | 266 / 282 ms | 首测 375 / 453 ms；优化后 **297 / 375 ms** | P95 ≤ 500 ms | 达标（较基线 +15～33%） |
+| ColdOpen | 外部 PowerShell 自动化观测 P50 / P95 | 354.340 / 548.164 ms | 首测 584.986 / 645.017 ms；优化后 **540.792 / 611.080 ms** | 参考 ≤500 ms | 仍 >500 ms（外部口径含进程加载/自动化轮询，与本轮前同样受限） |
+
+说明：
+- 新增两处实测性能回归已如实记录：WarmSwitch P95 +1.28 ms、ColdOpen 进程入口→首帧 P95 +93 ms；原因是更丰富的程序化 UI 控件树、玻璃画刷创建、首次主题/布局与音量更大的启动状态初始化。启动优化通过“调色板签名相同则跳过重建整棵控件树的 AcrylicBrush/角色”将首帧 P95 从 453 ms 降至 375 ms；仍建议后续把检查器/倍率菜单等延后到首帧之后构建。
+- 所有场景仍满足既定性能门槛（WarmSwitch P95 ≤50 ms、FastFlip P95 ≤200 ms、ColdOpen 应用内入口→首帧 P95 ≤500 ms）；新增动画只在交互/过渡期间运行，不额外解码或上传纹理；CanvasRenderer 的 Fit/Detail 缩小帧铺满源像素矩形修复不增加上传次数。
+- 关闭/退出：收尾时修复了 `ThumbnailStrip` 析构中释放指针捕获导致的约 10 秒进程滞留；修复后实测欢迎页/单图/网格/快看关闭耗时 187–208 ms（原约 9.6–10.2 秒）。修复不影响上表指标，未重跑基准。
+- 原始数据：`out/bench/WarmSwitch-summary.txt`、`out/bench/FastFlip-summary.txt`、`out/bench/ColdOpen-summary-final.txt`、`out/bench/*.csv`；本轮启动优化前后的两次 ColdOpen CSV 均已保留（后一次为最终 `ColdOpen.csv`）。

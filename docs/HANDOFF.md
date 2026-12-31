@@ -1,4 +1,6 @@
-# 拾景 · 第三轮开发交接文档
+# 拾景 · 第二轮交付交接文档（历史归档）
+
+> **2026-12-31 更新**：第三轮「流光 Fluid Gallery」UI/UX 重构已完成，最新交接请读 [HANDOFF_ROUND3_UI.md](HANDOFF_ROUND3_UI.md)，完整实现与限制见 [FLUID_GALLERY.md](FLUID_GALLERY.md)。以下 1–12 节保留第二轮交付的架构、不变量与历史验收记录，仍适用于后续维护。
 
 > 交接对象：接手「拾景」后续开发的工程师或新会话。
 > 仓库：<https://github.com/SherUnlocked-4869/shijing> · 分支：`main` · 当前版本：`0.1.0`（第二轮完成 M0–M4 与 M5 大部分）。

@@ -10,6 +10,14 @@ struct RenderColor {
 
 enum class CanvasBackground { Checkerboard, White, Black };
 
+// 画布背景模式（照片外部区域）：
+//   Neutral  使用 canvasBg 纯色（默认，保持既有行为）；
+//   Cinema   纯黑影院；
+//   Lightbox 纯白灯箱；
+//   Ambient  使用顶部/中心柔光/底部三色的纵向环境光渐变；
+//            backdrop 颜色默认透明（a=0）视为未设置，绘制时安全回退 canvasBg。
+enum class CanvasBackdrop { Neutral, Cinema, Lightbox, Ambient };
+
 struct RenderView {
     double scale = 1.0;
     double offsetX = 0.0;
@@ -24,6 +32,14 @@ struct RenderView {
     RenderColor checkerA{};
     RenderColor checkerB{};
     RenderColor matte{};
+    CanvasBackdrop backdrop = CanvasBackdrop::Neutral;
+    // 环境光三色：主窗口传入 renderer.ambientTop()/ambientBottom()/ambientGlow() 或过渡色。
+    // 默认 a=0（未设置）；任一颜色无效/不可用时 Ambient 回退 canvasBg。
+    RenderColor backdropTop{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor backdropBottom{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor backdropGlow{ 0.0f, 0.0f, 0.0f, 0.0f };
+    // 0..1 的渐变强度：向 canvasBg 插值；0 或非有限值回退 canvasBg。
+    float backdropStrength = 1.0f;
 };
 
 // 渲染所有者：所有 D3D11 / D2D 调用都在 UI 线程串行发生。
@@ -62,6 +78,13 @@ public:
     // 以当前帧与视图离屏重放 D2D 绘制并保存 PNG（验证/截图用，不改变交换链状态）。
     bool saveSnapshotPng(const std::wstring& path);
 
+    // 当前帧的环境光（仅在 setFrame()/上传时由边缘采样计算一次）。
+    // 含 alpha 的帧不可用；不可用时 ambientAvailable() 为 false，三色 getter 返回透明色（a=0）。
+    bool ambientAvailable() const { return ambientAvailable_; }
+    RenderColor ambientTop() const { return ambientAvailable_ ? ambientTop_ : RenderColor{ 0.0f, 0.0f, 0.0f, 0.0f }; }
+    RenderColor ambientBottom() const { return ambientAvailable_ ? ambientBottom_ : RenderColor{ 0.0f, 0.0f, 0.0f, 0.0f }; }
+    RenderColor ambientGlow() const { return ambientAvailable_ ? ambientGlow_ : RenderColor{ 0.0f, 0.0f, 0.0f, 0.0f }; }
+
 private:
     bool createDevice();
     bool createSwapChain();
@@ -71,6 +94,9 @@ private:
     bool uploadFrame();
     void releaseImage();
     bool ensureCheckerBrush();
+    bool ensureBackdropBrush(const RenderColor& top, const RenderColor& glow, const RenderColor& bottom);
+    void computeAmbient();
+    void resetAmbient();
     bool drawOnce();
     bool recoverDevice();
 
@@ -89,6 +115,15 @@ private:
     winrt::com_ptr<ID2D1BitmapBrush> checkerBrush_;
     RenderColor checkerBrushA_{}, checkerBrushB_{};
     float checkerBrushSize_ = 0.0f;
+    winrt::com_ptr<ID2D1LinearGradientBrush> backdropBrush_;
+    RenderColor backdropBrushTop_{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor backdropBrushGlow_{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor backdropBrushBottom_{ 0.0f, 0.0f, 0.0f, 0.0f };
+    bool ambientComputed_ = false;
+    bool ambientAvailable_ = false;
+    RenderColor ambientTop_{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor ambientBottom_{ 0.0f, 0.0f, 0.0f, 0.0f };
+    RenderColor ambientGlow_{ 0.0f, 0.0f, 0.0f, 0.0f };
     shijing::DecodedFrame frame_;
     RenderView view_;
     bool attached_ = false;

@@ -136,6 +136,59 @@ MainWindow::MainWindow(AppOptions options) : options_(std::move(options)) {
         }
     });
 
+    // 流光界面定时器：自动沉浸、倍率 HUD、缩放补间、元数据读取、转场兜底与环境光过渡。
+    chromeTimer_ = dispatcher_.CreateTimer();
+    chromeTimer_.Interval(std::chrono::milliseconds(4000));
+    chromeTimer_.IsRepeating(false);
+    chromeTimer_.Tick([this](auto&&, auto&&) { OnChromeIdle(); });
+
+    zoomHudTimer_ = dispatcher_.CreateTimer();
+    zoomHudTimer_.Interval(std::chrono::milliseconds(800));
+    zoomHudTimer_.IsRepeating(false);
+    zoomHudTimer_.Tick([this](auto&&, auto&&) { HideZoomHud(); });
+
+    zoomAnimTimer_ = dispatcher_.CreateTimer();
+    zoomAnimTimer_.Interval(std::chrono::milliseconds(15));
+    zoomAnimTimer_.IsRepeating(true);
+    zoomAnimTimer_.Tick([this](auto&&, auto&&) { OnZoomAnimTick(); });
+
+    metadataTimer_ = dispatcher_.CreateTimer();
+    metadataTimer_.Interval(std::chrono::milliseconds(130));
+    metadataTimer_.IsRepeating(false);
+    metadataTimer_.Tick([this](auto&&, auto&&) { RequestPhotoMetadataNow(); });
+
+    transitionGuardTimer_ = dispatcher_.CreateTimer();
+    transitionGuardTimer_.Interval(std::chrono::milliseconds(1500));
+    transitionGuardTimer_.IsRepeating(false);
+    transitionGuardTimer_.Tick([this](auto&&, auto&&) {
+        if (transitionActive_ && transitionOpening_) {
+            transitionFrameReady_ = true;
+            MaybeCompleteOpenTransition();
+        }
+    });
+
+    ambientTimer_ = dispatcher_.CreateTimer();
+    ambientTimer_.Interval(std::chrono::milliseconds(16));
+    ambientTimer_.IsRepeating(true);
+    ambientTimer_.Tick([this](auto&&, auto&&) { OnAmbientTick(); });
+
+    loadingDelayTimer_ = dispatcher_.CreateTimer();
+    loadingDelayTimer_.Interval(std::chrono::milliseconds(120));
+    loadingDelayTimer_.IsRepeating(false);
+    loadingDelayTimer_.Tick([this](auto&&, auto&&) {
+        if (loadingTarget_) { loadingChipForced_ = true; UpdateLoadingChip(); }
+    });
+
+    // 冷启动/快看时首帧往往在窗口首次合成前已 Present；稍后再提交一次同一帧，避免首屏等待下一次交互才可见。
+    postPresentTimer_ = dispatcher_.CreateTimer();
+    postPresentTimer_.Interval(std::chrono::milliseconds(170));
+    postPresentTimer_.IsRepeating(false);
+    postPresentTimer_.Tick([this](auto&&, auto&&) {
+        if (!closed_ && hasCurrentFrame_ && !gridMode_ && !loadingTarget_ && rendererAttached_ && !rendererFailed_ && !transitionActive_) {
+            RenderCanvasNow();
+        }
+    });
+
     // 对话框首次打开后等待布局生成可视子树，再把焦点送进第一个可交互控件（短延迟重试）。
     dialogFocusTimer_ = dispatcher_.CreateTimer();
     dialogFocusTimer_.Interval(std::chrono::milliseconds(50));
@@ -148,10 +201,14 @@ MainWindow::MainWindow(AppOptions options) : options_(std::move(options)) {
         try {
             // 窗口重新激活时轻量刷新侧栏在线/离线状态（目录可能刚被拔插或改名）。
             if (args.WindowActivationState() != WindowActivationState::Deactivated) RefreshSidebarData();
+            if (args.WindowActivationState() != WindowActivationState::Deactivated && hasCurrentFrame_ && !gridMode_ && rendererAttached_ && !rendererFailed_) {
+                RenderCanvasNow();
+            }
         } catch (...) {}
     });
 
     decode_.start();
+    motionProfile_ = shijing::ui::fluid::makeMotionProfile(motionPreset_, reduceMotionSetting_);
     debugLog(L"MainWindow ctor before ApplyTheme");
     ApplyThemeToUi();
     debugLog(L"MainWindow ctor exit");
@@ -218,6 +275,21 @@ void MainWindow::OnClosed() {
     if (highContrastTimer_) highContrastTimer_.Stop();
     if (dialogFocusTimer_) dialogFocusTimer_.Stop();
     if (idleTimer_) idleTimer_.Stop();
+    if (chromeTimer_) chromeTimer_.Stop();
+    if (zoomHudTimer_) zoomHudTimer_.Stop();
+    if (zoomAnimTimer_) zoomAnimTimer_.Stop();
+    if (metadataTimer_) metadataTimer_.Stop();
+    if (transitionGuardTimer_) transitionGuardTimer_.Stop();
+    if (ambientTimer_) ambientTimer_.Stop();
+    if (loadingDelayTimer_) loadingDelayTimer_.Stop();
+    if (postPresentTimer_) postPresentTimer_.Stop();
+    ++photoMetaSerial_;
+    CancelTransitionStoryboard();
+    CancelFlipAnimations();
+    if (zoomHudStoryboard_) { try { zoomHudStoryboard_.Stop(); } catch (...) {} }
+    if (zoomMenuStoryboard_) { try { zoomMenuStoryboard_.Stop(); } catch (...) {} }
+    if (chromeStoryboard_) { try { chromeStoryboard_.Stop(); } catch (...) {} }
+    if (infoStoryboard_) { try { infoStoryboard_.Stop(); } catch (...) {} }
     ResetAnimationState();
     if (automationTimer_) automationTimer_.Stop();
     store_.close();
@@ -312,6 +384,21 @@ shijing::ui::RenderView MainWindow::BuildRenderView() const {
     v.checkerA = toRenderColor(palette_.checkerA);
     v.checkerB = toRenderColor(palette_.checkerB);
     v.matte = (v.background == CanvasBackground::White) ? RenderColor{ 1, 1, 1, 1 } : RenderColor{ 0, 0, 0, 1 };
+    const bool ambientOn = canvasBackdropSetting_ == L"ambient" && ambientEnabledSetting_ &&
+        shijing::ui::fluid::allowAmbient(motionProfile_) && renderer_.ambientAvailable() && ambientTopCur_.a > 0.5f;
+    if (ambientOn) {
+        v.backdrop = CanvasBackdrop::Ambient;
+        v.backdropTop = ambientTopCur_;
+        v.backdropBottom = ambientBottomCur_;
+        v.backdropGlow = ambientGlowCur_;
+        v.backdropStrength = 1.0f;
+    } else if (canvasBackdropSetting_ == L"cinema") {
+        v.backdrop = CanvasBackdrop::Cinema;
+    } else if (canvasBackdropSetting_ == L"lightbox") {
+        v.backdrop = CanvasBackdrop::Lightbox;
+    } else {
+        v.backdrop = CanvasBackdrop::Neutral;
+    }
     return v;
 }
 
@@ -344,7 +431,8 @@ shijing::ui::CanvasBackground MainWindow::CurrentBackground() const {
 void MainWindow::UpdateCanvasVisibility() {
     if (!canvasHost_) return;
     const bool gridVisible = gridMode_ && entriesComplete_ && !entries_.empty();
-    if (gridHost_) gridHost_.Visibility(gridVisible ? Visibility::Visible : Visibility::Collapsed);
+    const bool keepGridForFade = gridFadingForOpen_ && !gridMode_;
+    if (gridHost_) gridHost_.Visibility((gridVisible || keepGridForFade) ? Visibility::Visible : Visibility::Collapsed);
     if (canvasInput_) canvasInput_.Visibility(gridMode_ ? Visibility::Collapsed : Visibility::Visible);
     if (swapPanel_) swapPanel_.Visibility((gridMode_ || rendererFailed_ || rendererAttached_ == false) ? Visibility::Collapsed : Visibility::Visible);
     if (fallbackImage_) fallbackImage_.Visibility((!gridMode_ && rendererFailed_ && fallbackSource_) ? Visibility::Visible : Visibility::Collapsed);
@@ -355,23 +443,11 @@ void MainWindow::UpdateCanvasVisibility() {
     if (errorOverlay_) {
         errorOverlay_.Visibility(errorContext_ != ErrorContext::None ? Visibility::Visible : Visibility::Collapsed);
     }
-    const bool quick = QuickLook();
-    const bool stripVisible = !quick && !gridMode_ && entriesComplete_ && !entries_.empty();
-    if (stripHost_) stripHost_.Visibility(stripVisible ? Visibility::Visible : Visibility::Collapsed);
-    strip_.setActive(stripVisible);
-    if (stripHost_ && stripVisible) strip_.relayout();
-    const bool bottomVisible = !quick && !gridMode_;
-    if (bottomBar_) bottomBar_.Visibility(bottomVisible ? Visibility::Visible : Visibility::Collapsed);
-    if (mainRoot_ && mainRoot_.RowDefinitions().Size() > 2) {
-        mainRoot_.RowDefinitions().GetAt(2).Height(GridLength(bottomVisible ? 48.0 : 0.0, GridUnitType::Pixel));
-    }
-    if (modeToggle_) modeToggle_.Visibility(quick ? Visibility::Collapsed : Visibility::Visible);
-    if (sidebarToggleBtn_) sidebarToggleBtn_.Visibility(quick ? Visibility::Collapsed : Visibility::Visible);
-    if (quickBar_) quickBar_.Visibility((quick && !gridMode_ && quickBarShown_) ? Visibility::Visible : Visibility::Collapsed);
     grid_.setActive(gridVisible);
     if (gridHost_ && gridVisible) {
         grid_.relayout();
     }
+    UpdateModeChrome();
 }
 
 bool MainWindow::PresentInFallback(const std::shared_ptr<shijing::DecodedFrame>& frame) {
@@ -442,6 +518,13 @@ void MainWindow::OpenTempFiles(const std::vector<std::wstring>& files) {
     if (unique.empty()) return;
     NoteUserActivity();
     SaveProgressNow();
+    if (transitionActive_) AbortTransition();
+    CancelTransitionStoryboard();
+    CancelFlipAnimations();
+    CloseZoomMenu();
+    if (chromeTimer_) chromeTimer_.Stop();
+    chromeVisible_ = true;
+    openedFromGallery_ = false;
     currentFolderId_ = -1;
     restorePending_ = false;
     restoreHasSaved_ = false;
@@ -481,6 +564,14 @@ void MainWindow::StartFolderSession(const std::wstring& dirRaw, const std::wstri
     const std::wstring dir = normalizeDisplayPath(dirRaw);
     NoteUserActivity();
     SaveProgressNow();
+    if (transitionActive_) AbortTransition();
+    CancelTransitionStoryboard();
+    CancelFlipAnimations();
+    CloseZoomMenu();
+    if (chromeTimer_) chromeTimer_.Stop();
+    chromeVisible_ = true;
+    openedFromGallery_ = false;
+    pendingCloseTransition_ = false;
     StopWatcher();
     CancelFrameJobs();
     CancelPrefetchJobs();
@@ -541,7 +632,7 @@ void MainWindow::StartFolderSession(const std::wstring& dirRaw, const std::wstri
     if (storeReady_ && !QuickLook()) {
         std::string serr;
         if (auto rec = store_.findFolderByPath(dir, &serr)) currentFolderId_ = rec->id;
-        if (currentFolderId_ >= 0) {
+        if (currentFolderId_ >= 0 && restoreProgressSetting_) {
             if (auto bs = store_.getBrowseState(currentFolderId_, &serr)) {
                 restoreHasSaved_ = true;
                 sort_.field = bs->sortBy == L"modified" ? shijing::SortField::Modified : (bs->sortBy == L"size" ? shijing::SortField::Size : shijing::SortField::Name);
@@ -557,7 +648,7 @@ void MainWindow::StartFolderSession(const std::wstring& dirRaw, const std::wstri
         }
         if (!explicitTarget) {
             restorePending_ = true;
-            if (!restoreHasSaved_) restoreGridMode_ = true; // 首次打开目录默认网格
+            if (!restoreHasSaved_) restoreGridMode_ = (defaultOpenMode_ != L"single"); // 首次打开目录默认网格（或用户设置的默认打开模式）
         } else {
             restorePending_ = false;
             restoreGridMode_ = false;
@@ -892,7 +983,15 @@ void MainWindow::StepNavigation(shijing::NavKey key, bool fromKey) {
     }
     if (entries_.empty()) return;
     const int next = shijing::applyNavigation(selectedIndex_, static_cast<int>(entries_.size()), key);
-    if (next >= 0 && next != selectedIndex_) SelectIndex(next, true);
+    if (next < 0 || next == selectedIndex_) {
+        if (!gridMode_ && !QuickLook()) {
+            const int dir = (key == shijing::NavKey::Next || key == shijing::NavKey::Last) ? 1 : -1;
+            StartEdgeBounce(dir);
+        }
+        return;
+    }
+    if (!gridMode_) pendingFlipDirection_ = next > selectedIndex_ ? 1 : -1;
+    SelectIndex(next, true);
 }
 
 std::pair<std::uint32_t, std::uint32_t> MainWindow::FitTargetDims() const {
@@ -972,6 +1071,13 @@ void MainWindow::BeginSelection(const shijing::FileEntry& entry, int index) {
     detailFailed_ = false;
     refreshingFit_ = false;
     loadingTarget_ = true;
+    loadingBeganAtMs_ = steadyMs();
+    loadingChipForced_ = false;
+    if (loadingDelayTimer_) {
+        loadingDelayTimer_.Stop();
+        loadingDelayTimer_.Interval(std::chrono::milliseconds(120));
+        loadingDelayTimer_.Start();
+    }
     requestStartMs_ = steadyMs();
     lastPresentLatencyMs_ = -1.0;
     lastPresentCacheHit_ = false;
@@ -1199,6 +1305,9 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
         viewport_.setImage(sourceW, sourceH);
         viewport_.setViewport(canvasPhysicalW_ > 0.0 ? canvasPhysicalW_ : 1800.0, canvasPhysicalH_ > 0.0 ? canvasPhysicalH_ : 1200.0);
         viewport_.fit();
+        if (defaultZoomSetting_ == L"actual") {
+            viewport_.zoomTo(1.0, viewport_.viewportW() * 0.5, viewport_.viewportH() * 0.5);
+        }
     }
     bool rendered = false;
     if (!rendererFailed_ && rendererAttached_ && renderer_.attached()) {
@@ -1238,6 +1347,8 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
     emptyKind_ = EmptyKind::None;
     presentedIndex_ = selectedIndex_;
     loadingTarget_ = false;
+    loadingChipForced_ = false;
+    loadingChipForced_ = false;
     refreshingFit_ = false;
     frameIsNative_ = frame->meta.width >= frame->meta.sourceWidth && frame->meta.height >= frame->meta.sourceHeight;
     // 动画：首帧解码成功（含缓存命中）后记录动画状态并在后台探测完整信息；不阻塞首帧/UI。
@@ -1271,6 +1382,19 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
     }
     UpdateLoadingChip();
     UpdateInfoPanel();
+    if (newTargetPresented) {
+        if (postPresentTimer_) { postPresentTimer_.Stop(); postPresentTimer_.Start(); }
+        if (transitionActive_ && transitionOpening_ && presentedIndex_ == transitionIndex_) {
+            transitionFrameReady_ = true;
+            MaybeCompleteOpenTransition();
+        }
+        if (pendingFlipDirection_ != 0 && !transitionActive_) {
+            const int dir = pendingFlipDirection_;
+            pendingFlipDirection_ = 0;
+            StartFlipIn(dir);
+        }
+    }
+    ScheduleAmbientTransition();
     // 动画帧呈现不逐帧重置进度定时器：进度由切图/网格/关闭等时机保存；静态图保持原行为。
     if (!(frame->meta.animated && frame->meta.frameCount > 1)) {
         NextOperationMs();
@@ -1303,6 +1427,10 @@ void MainWindow::HandleFitFailure(const shijing::ViewerError& errorRaw) {
     currentError_ = error;
     ShowFileError(error);
     UpdateAllUi();
+    if (transitionActive_ && transitionOpening_) {
+        transitionFrameReady_ = true;
+        MaybeCompleteOpenTransition();
+    }
 }
 
 void MainWindow::OnResizeDebounce() {
@@ -1433,7 +1561,9 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
     if (it != thumbSources_.end()) {
         thumbLru_.remove(key);
         thumbLru_.push_front(key);
-        callback(it->second.try_as<SoftwareBitmapSource>());
+        auto aspectIt = thumbAspects_.find(key);
+        const double aspect = aspectIt != thumbAspects_.end() ? aspectIt->second : 1.5;
+        callback(it->second.try_as<SoftwareBitmapSource>(), aspect);
         return;
     }
     auto pit = thumbPending_.find(key);
@@ -1451,10 +1581,13 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
             try { cachedSource = MakeSoftwareBitmapSource(cachedFrame).try_as<SoftwareBitmapSource>(); } catch (...) { cachedSource = nullptr; }
             if (cachedSource) {
                 thumbSources_.insert_or_assign(key, cachedSource);
+                const double aspect = cachedFrame.meta.height > 0
+                    ? static_cast<double>(cachedFrame.meta.width) / static_cast<double>(cachedFrame.meta.height) : 1.5;
+                thumbAspects_.insert_or_assign(key, aspect);
                 thumbLru_.remove(key);
                 thumbLru_.push_front(key);
                 TrimThumbnailCache();
-                callback(cachedSource);
+                callback(cachedSource, aspect);
                 return;
             }
             // 磁盘帧存在但无法构造位图源时继续走解码，不向调用方回调空源。
@@ -1485,17 +1618,22 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
                 auto callbacks = std::move(pit->second.callbacks);
                 self->thumbPending_.erase(pit);
                 SoftwareBitmapSource src{ nullptr };
+                double aspect = 1.5;
                 if (shared->ok) {
                     try { src = self->MakeSoftwareBitmapSource(shared->frame).try_as<SoftwareBitmapSource>(); } catch (...) { src = nullptr; }
+                    if (shared->frame.meta.height > 0) {
+                        aspect = static_cast<double>(shared->frame.meta.width) / static_cast<double>(shared->frame.meta.height);
+                    }
                 }
                 if (src) {
                     self->thumbSources_.insert_or_assign(key, src);
+                    self->thumbAspects_.insert_or_assign(key, aspect);
                     self->thumbLru_.remove(key);
                     self->thumbLru_.push_front(key);
                     self->TrimThumbnailCache();
                 }
                 for (auto& cb : callbacks) {
-                    try { cb(src); } catch (...) {}
+                    try { cb(src, aspect); } catch (...) {}
                 }
             });
         });
@@ -1506,6 +1644,7 @@ void MainWindow::TrimThumbnailCache() {
         const auto key = thumbLru_.back();
         thumbLru_.pop_back();
         thumbSources_.erase(key);
+        thumbAspects_.erase(key);
     }
 }
 
@@ -1537,14 +1676,12 @@ void MainWindow::UpdateAllUi() {
     UpdateLoadingChip();
     UpdateEmptyState();
     UpdateCanvasVisibility();
-    if (mainRoot_ && mainRoot_.RowDefinitions().Size() > 2) {
-        const bool bottomVisible = !QuickLook() && !gridMode_;
-        mainRoot_.RowDefinitions().GetAt(2).Height(GridLength(bottomVisible ? 48.0 : 0.0, GridUnitType::Pixel));
-    }
+    UpdateViewerCenterInfo();
+    if (!gridMode_ || infoVisible_) SchedulePhotoMetadata();
 }
 
 void MainWindow::UpdateHeader() {
-    if (!folderLabel_ || !fileLabel_) return;
+    if (!folderLabel_) return;
     const shijing::FileEntry* shown = DisplayedEntry();
     std::wstring folderText, fileText, folderTip, fileTip;
     if (shown) {
@@ -1570,9 +1707,9 @@ void MainWindow::UpdateHeader() {
         if (!entriesComplete_) fileText = L"正在读取文件夹…";
     }
     folderLabel_.Text(hstring(folderText));
-    fileLabel_.Text(hstring(fileText));
+    if (fileLabel_) fileLabel_.Text(hstring(fileText));
     ToolTipService::SetToolTip(folderLabel_, box_value(hstring(folderTip)));
-    ToolTipService::SetToolTip(fileLabel_, box_value(hstring(fileTip)));
+    if (fileLabel_) ToolTipService::SetToolTip(fileLabel_, box_value(hstring(fileTip)));
     if (shown) Title(hstring(L"拾景 — " + shown->name));
     else Title(L"拾景");
     if (errorContext_ == ErrorContext::File && !errorFilePath_.empty()) {
@@ -1614,7 +1751,11 @@ void MainWindow::UpdateNavUi() {
         const auto& m = renderer_.frame().meta;
         dims = std::to_wstring(m.sourceWidth) + L" × " + std::to_wstring(m.sourceHeight);
     }
-    if (dimsLabel_.Text() != hstring(dims)) dimsLabel_.Text(hstring(dims));
+    if (dimsLabel_ && dimsLabel_.Text() != hstring(dims)) dimsLabel_.Text(hstring(dims));
+    if (const auto* shownEntry = SelectedEntry()) {
+        setToolTip(folderLabel_, currentDir_.empty() ? directoryOf(shownEntry->path) : currentDir_);
+        setToolTip(indexLabel_, L"当前图片 " + std::to_wstring(selectedIndex_ + 1) + L" / " + std::to_wstring(n));
+    }
 }
 
 void MainWindow::UpdateZoomUi() {
@@ -1646,13 +1787,23 @@ void MainWindow::UpdateZoomUi() {
             ic.Glyph(fullscreen_ ? L"\uE73F" : L"\uE740");
         }
     }
+    if (zoomSlider_ && hasCurrentFrame_ && viewport_.hasImage() && !rendererFailed_) {
+        UpdateZoomControls(viewport_.scale());
+    }
 }
 
 void MainWindow::UpdateLoadingChip() {
     if (!loadingChip_) return;
+    if (loadingRing_) loadingRing_.IsActive(false);
     ChipMode mode = ChipMode::Hidden;
     std::wstring text;
     if (loadingTarget_) {
+        // 100ms 内不显示加载提示：很快完成的切图只呈现结果，不出现转圈闪烁。
+        if (!loadingChipForced_ && steadyMs() - loadingBeganAtMs_ < 100.0) {
+            loadingChip_.Visibility(Visibility::Collapsed);
+            return;
+        }
+        loadingChipForced_ = true;
         const shijing::FileEntry* target = SelectedEntry();
         text = L"正在打开";
         if (target) text += L" " + target->name;
@@ -1670,6 +1821,7 @@ void MainWindow::UpdateLoadingChip() {
     }
     if (mode == ChipMode::Hidden) {
         loadingChip_.Visibility(Visibility::Collapsed);
+        loadingChipForced_ = false;
         return;
     }
     loadingChip_.Visibility(Visibility::Visible);
@@ -1689,11 +1841,12 @@ void MainWindow::UpdateEmptyState() {
     switch (emptyKind_) {
         case EmptyKind::Initial:
             emptyTitle_.Text(L"拾景");
-            emptyDesc_.Text(L"从一张照片开始。打开本地图片或文件夹，也可以直接把图片、文件夹拖到这里。");
+            emptyDesc_.Text(L"从一张照片开始");
             emptyOpenImageBtn_.Visibility(Visibility::Visible);
             emptyOpenFolderBtn_.Visibility(Visibility::Visible);
             emptyRelocateBtn_.Visibility(Visibility::Collapsed);
-            emptyDropHint_.Text(L"支持 JPG、JPEG 与 PNG · 原图不会被修改");
+            emptyDropHint_.Text(L"打开本地图片或文件夹，也可以直接拖放到这里 · 原图只读");
+            if (emptyRecentPanel_) RefreshEmptyRecentCovers();
             break;
         case EmptyKind::EmptyFolder:
             emptyTitle_.Text(L"这里还没有支持的图片");
@@ -1702,6 +1855,7 @@ void MainWindow::UpdateEmptyState() {
             emptyOpenFolderBtn_.Visibility(Visibility::Visible);
             emptyRelocateBtn_.Visibility(Visibility::Collapsed);
             emptyDropHint_.Text(hstring(currentDir_.empty() ? L"" : currentDir_));
+            if (emptyRecentPanel_) emptyRecentPanel_.Visibility(Visibility::Collapsed);
             break;
         case EmptyKind::Offline:
             emptyTitle_.Text(L"上次浏览的文件夹暂时无法访问");
@@ -1710,6 +1864,7 @@ void MainWindow::UpdateEmptyState() {
             emptyOpenFolderBtn_.Visibility(Visibility::Collapsed);
             emptyRelocateBtn_.Visibility(Visibility::Visible);
             emptyDropHint_.Text(hstring(currentDir_.empty() ? L"" : currentDir_));
+            if (emptyRecentPanel_) emptyRecentPanel_.Visibility(Visibility::Collapsed);
             break;
         default:
             break;
@@ -1741,6 +1896,10 @@ void MainWindow::ShowInitialEmpty() {
     restoreApplyOffset_ = false;
     gridMode_ = false;
     gridFocus_ = -1;
+    sidebarOpen_ = false;
+    sidebarWasOpenBeforeViewer_ = false;
+    chromeVisible_ = true;
+    openedFromGallery_ = false;
     RebuildSidebar();
     // 保留 gridMode_ 由上层恢复决定。
     if (renderer_.hasFrame()) renderer_.clearFrame();
@@ -1779,6 +1938,7 @@ void MainWindow::ShowFolderError(const shijing::ViewerError& error) {
     errorFile_.Text(hstring(currentDir_));
     errorMessage_.Text(hstring(error.message.empty() ? L"请检查文件夹是否存在以及是否有访问权限。" : error.message));
     errorRetryBtn_.Visibility(Visibility::Visible);
+    if (errorPrevBtn_) errorPrevBtn_.Visibility(Visibility::Collapsed);
     errorNextBtn_.Visibility(Visibility::Collapsed);
     SetErrorSecondary(L"\uE838", L"打开文件夹", true);
     SetThemedRole(errorIcon_, L"fg:danger");
@@ -1793,6 +1953,7 @@ void MainWindow::ShowFileError(const shijing::ViewerError& error) {
     errorFile_.Text(hstring(fileNameOf(errorFilePath_)));
     errorMessage_.Text(hstring(error.message.empty() ? L"文件可能已损坏，或当前账户没有读取权限。" : error.message));
     errorRetryBtn_.Visibility(Visibility::Visible);
+    if (errorPrevBtn_) errorPrevBtn_.Visibility(selectedIndex_ > 0 ? Visibility::Visible : Visibility::Collapsed);
     const bool canNext = selectedIndex_ + 1 < static_cast<int>(entries_.size());
     errorNextBtn_.Visibility(canNext ? Visibility::Visible : Visibility::Collapsed);
     SetErrorSecondary(L"\uE8E5", L"打开图片", true);

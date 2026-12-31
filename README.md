@@ -1,14 +1,29 @@
-# 拾景 · Windows 11 本地图片查看器
+# 拾景 · 流光 Fluid Gallery · Windows 11 本地图片查看器
 
-> 仓库：<https://github.com/SherUnlocked-4869/shijing> · 分支：`main` · 第二轮开发（M2/M3/M4 完成，M5 打包就绪；MSIX 安装验收需管理员，详见 [docs/MSIX.md](docs/MSIX.md)）。第三轮接手请读 [docs/HANDOFF.md](docs/HANDOFF.md)。
+> 仓库：<https://github.com/SherUnlocked-4869/shijing> · 分支：main · 版本 0.1.0 · **第三轮 UI/UX 重构「流光 Fluid Gallery」已完成**。
+> 第三轮实现与验收：[FLUID_GALLERY.md](docs/FLUID_GALLERY.md) · 交接：[HANDOFF_ROUND3_UI.md](docs/HANDOFF_ROUND3_UI.md) · 性能：[PERF.md](docs/PERF.md) · 第二轮历史交接：[HANDOFF.md](docs/HANDOFF.md) · 可选 MSIX 安装说明：[MSIX.md](docs/MSIX.md)。
 
-拾景是一个原生 Windows 11 本地图片查看器：照片占据主区域，打开即看，方向键连续翻图，滚轮以指针为锚点缩放，双击在适应与 100% 之间切换，透明区域以棋盘格或纯色显示。支持多格式静图与 GIF/WebP/APNG 动画播放、磁盘缩略图缓存、大目录虚拟化、高对比度与键盘/读屏可访问性。所有浏览与收藏都在本机完成，不上传图片，不修改原文件。
+拾景是一个原生 Windows 11 本地图片查看器。第三轮将整个应用重构为“照片优先”的沉浸式本地相册：悬浮磨砂侧栏与三样式照片墙；双击照片原位展开、反向收拢回当前浏览位置；沉浸单图里工具自动退场，鼠标靠近底部时浮现玻璃控制岛与动态磁吸胶片带，胶片带可悬停波浪放大、按住左右拖动扫图；控制岛悬停展开缩放滑杆、点击展开倍率菜单；右侧玻璃检查器展示真实 EXIF 信息；分组设置即时预览并持久化；支持智能环境光、快看单工具栏、欢迎页、拖放与错误状态。底层仍是 C++20 / C++/WinRT / WinUI 3 / D3D11+Direct2D 原生画布，WIC 解码、虚拟化、缓存预算、SQLite 与本机隐私边界保持不变，不上传图片，不修改原文件。
 
-![浏览器模式 · 单图](docs/screenshots/browser-single.png)
+![沉浸单图 · 流光](docs/screenshots/fluid/fluid-viewer-immersive.jpg)
 
-| 浏览器网格 | 快看模式（浮动工具栏） |
+| 浅色照片墙 | 深色照片墙 |
 | --- | --- |
-| ![网格](docs/screenshots/browser-grid.png) | ![快看](docs/screenshots/quick-look-toolbar.png) |
+| ![浅色照片墙](docs/screenshots/fluid/fluid-grid-light.jpg) | ![深色照片墙](docs/screenshots/fluid/fluid-grid-dark.jpg) |
+
+| 动态磁吸胶片带与拖动扫图 | 快看模式（单玻璃工具栏） |
+| --- | --- |
+| ![胶片带](docs/screenshots/fluid/fluid-filmstrip-drag.jpg) | ![快看](docs/screenshots/fluid/fluid-quick.jpg) |
+
+## 第三轮 · 流光 Fluid Gallery（已完成）
+
+- **设计系统**：浅/深/高对比调色板（#F5F5F7 / #161618 / #EEEEF0 等）、AcrylicBrush 玻璃与实体降级、圆角/间距/断点/字体 Token、Segoe Fluent Icons 线性图标、三套动效预设（灵动/均衡/极速）与减少动态/跟随系统设置。
+- **Gallery**：悬浮磨砂侧栏（默认 218 DIP、184–320 可调、真实文件夹封面、离线重连）；沉浸/原始比例/文件三种虚拟化网格；悬停微放大+渐变+文件名上浮；选中细焦点环；Ctrl+滚轮以指针为锚点调密度并平滑重排。
+- **Viewer**：无固定侧栏/底栏；顶部左/中/右玻璃胶囊；边缘条件显隐的翻页圆钮；智能控制岛（悬停展开滑杆、点击展开倍率菜单+自定义 10–800%）；滚轮指针锚点缩放 + 800ms 倍率 HUD；双击以点击点聚焦/再双击适应；自动沉浸与鼠标移动恢复；首尾 8 DIP 回弹。
+- **核心转场**：网格↔单图共享元素原位展开/收拢（330/290ms，XAML 短生命周期覆盖层 + 原生画布无缝交接；可中途打断、失败降级）；翻图 4% 位移/淡入；胶片带 Dock 波浪放大、当前居中/首尾停靠、按住左右拖动扫图（120 DIP 浮动预览，onScrub 实时刷新主画布，松开吸附）。
+- **Quick Look**：无侧栏/无品牌/无永久胶片带，单个底部玻璃工具栏，1.8 秒自动隐藏，B 按需展开胶片带，“在图库中打开”保留当前文件与位置。
+- **辅助体验**：右侧玻璃信息检查器（真实 EXIF/ICC/位深/动画/受限预览，点击复制，网格焦点跟随，窄窗底部抽屉）；双栏分组设置即时生效并持久化（fluid.* 键，不改 SQLite 模式）；环境光/影院/灯箱/中性背景；原创叠层欢迎页+最近封面；拖放/延迟加载/错误卡/右键菜单/微交互；新增 B、H、Ctrl+, 快捷键。
+- **验证**：Release/Debug 构建；Core/WIC/Storage/Cache 套件全绿；更新后的 UI 自动化 **23 场景 / 249 项全绿**；新增 tools/fluid-acceptance.ps1 真实 SendInput 鼠标键盘验收 **22/22**；实机截图见 [docs/screenshots/fluid/](docs/screenshots/fluid/)；详情与已知限制见 [FLUID_GALLERY.md](docs/FLUID_GALLERY.md)。
 
 ## 本轮能力
 
@@ -19,7 +34,7 @@
 - **缩放与平移**：物理像素计算；适应倍率与居中；100% 像素对齐；指针锚点滚轮缩放；双击/`1` 切换实际大小；拖拽平移且不露白；小图/超大图边界夹紧；`0`、`+`、`-`、Esc 行为符合交接书；**PerMonitorV2 高 DPI**（150% 实测画布 1472×867 物理像素，CompositionScale=1.5）。
 - **浏览**：自然排序（`IMG_2` 在 `IMG_10` 前）、名称/修改时间/大小升降序、首尾停住不回绕、扫描期方向键缓存并只在最终目标上落图；`FileIdBothDirectoryInfo` 批量枚举（万张目录应用内枚举 P50 71ms），保留旧枚举回退。
 - **结果一致性**：`PresentGate` 票据校验 + 每次选图递增代号；迟到成功/失败/预览均不能覆盖当前图；补清晰图失败保留预览并提供重试；文件监视刷新时保持当前文件身份与旧画面；动画帧使用视图票据序列化，旧帧被拦截。
-- **界面**：Fluent 风格顶栏、可收起/可拖拽调宽（168–320 DIP 持久化）侧栏、收藏离线“重新关联…”（保持目录 ID/进度、冲突不合并）、收藏拖拽排序与上移下移、最近访问、虚拟化缩略带与网格（可见行 ±2）、网格锚点按相对路径精确恢复、≤525 DIP 紧凑布局（次要操作收进“更多”）、`Ctrl+滚轮` 调列宽 96–280 DIP、信息面板跟随网格焦点、空态/错误态/加载提示、全屏、Toast、快看 1.8 秒自动隐藏浮动工具栏、高对比度调色板（系统高对比度优先）、Tab/Shift+Tab 焦点顺序、对话框焦点约束、读屏 Automation 名称。
+- **界面**：悬浮磨砂侧栏（默认 218 DIP、184–320 DIP 可拖拽调宽并持久化）、收藏离线“重新关联…”（保持目录 ID/进度、冲突不合并）、收藏拖拽排序与上移下移、最近访问、虚拟化胶片带与三样式网格（可见行 ±2）、网格锚点按相对路径精确恢复、800 DIP 以下侧栏转抽屉、600 DIP 以下检查器转底部抽屉（500/360 DIP 已实测）、`Ctrl+滚轮` 调列宽、检查器跟随网格焦点、空态/错误态/加载提示、全屏、Toast、快看工具栏自动隐藏、高对比度调色板（系统高对比度优先）、Tab/Shift+Tab 焦点顺序、对话框焦点约束、读屏 Automation 名称。
 - **持久化**：SQLite 3.55（001 迁移逐字建表）保存收藏、别名、置顶、排序、浏览进度、设置；`historyEpoch` 防旧写入复活历史；关闭/清除历史不影响收藏与独立进度；`--no-storage` 不写数据库也不写磁盘缩略图缓存。
 - **缓存与预算**：CPU 帧缓存 64 MiB LRU（FrameCache）；磁盘缩略图缓存 512 MiB（临时文件 + 原子替换、CRC 校验、损坏清理、LRU 淘汰、设置内开关/占用/清空、`%LOCALAPPDATA%\Shijing\thumbnails`，绝不写图片目录）；预读在途预算 128 MiB（BudgetTracker，超限跳过预读）；GPU 细节帧预算 128 MiB（Detail `maxOutputPixels=33.5M`，超大图降级 `limitedPreview` 并在信息面板标注）；空闲 30 秒裁剪帧/内存缩略图缓存并修剪工作集。
 - **主题**：跟随系统/浅色/深色；画布透明底纹棋盘格/白/黑；设置即时生效并持久化。
@@ -27,8 +42,8 @@
 
 ### 已确认的交互细节
 
-- 快看模式无侧栏、无缩略带，底部为覆盖式浮动工具栏；指针静止 1.8 秒后隐藏，移动或按键即恢复，打开菜单/拖动期间不隐藏。
-- 正常浏览：`Esc` 先关信息面板，再退出全屏，再从网格回单图；自由缩放回适应；已适应时保持窗口。快看模式 `Esc` 直接关窗。
+- 快看模式无侧栏、无永久缩略带，底部为单胶囊浮动工具栏；指针静止 1.8 秒后隐藏，移动或按键即恢复，打开菜单/拖动期间不隐藏；`B` 可按需展开胶片带。
+- 正常浏览：`Esc` 依次关闭倍率菜单 → 信息检查器 → 退出全屏 → 中断转场/从网格进入的单图返回网格 → 自由缩放回适应；快看模式依次关闭信息/全屏后再关窗。
 - 文本编辑/模态对话框打开时不触发主快捷键；模态内 `Esc` 关闭对话框；Tab 在对话框内循环，关闭后焦点回主区域。
 - 首尾越界时按钮同步禁用；损坏文件错误页提供「上一张 / 下一张」与重试可达路径。
 - 动画：`Space`/按钮切换播放暂停；播放中缩放需清晰帧时按 Detail 预算解码；网格/缩略带只用首帧；暂停后才允许空闲裁剪。
@@ -53,6 +68,7 @@
 .\tools\test.ps1 -Configuration Release
 
 # 专项验收/压测（不纳入默认 test.ps1）
+.\tools\fluid-acceptance.ps1 -Configuration Release        # 流光真实鼠标/键盘验收（悬停/转场/胶片带拖动/缩放）
 .\tools\desktop-acceptance.ps1 -Configuration Release   # 真实 OS 窗口截屏 + 物理输入/DPI
 .\tools\stress-test.ps1 -Configuration Release           # 10000 张目录 20 轮
 .\tools\m5-resilience-test.ps1 -Configuration Release   # 存储损坏/不可用、历史、多窗口
@@ -78,7 +94,7 @@
 
 ## 安装（Windows Setup · 实机安装推荐）
 
-直接双击 `out\setup\Shijing-Setup-0.1.0-x64.exe`（约 16.13 MB，SHA-256 `0A782816…803FC`）：按当前用户安装到 `%LOCALAPPDATA%\Programs\Shijing`，**无需管理员权限/UAC/证书信任**；自带 VC++ 运行库；创建开始菜单快捷方式与卸载项；可选桌面快捷方式；可选把拾景加入 JPG/PNG/GIF/WebP/AVIF/HEIF/BMP/TIFF/ICO 等图片的“打开方式”（不修改默认图片查看器）；卸载保留 `%LOCALAPPDATA%\Shijing` 下的收藏/历史/缩略图缓存。`tests\setup-test.ps1` 已实际验证静默安装→校验文件/注册表/快捷方式→启动已安装程序→静默卸载清理，**29/29 通过**。详细说明与静默参数见 [docs/INSTALLER.md](docs/INSTALLER.md)。
+直接双击 `out\setup\Shijing-Setup-0.1.0-x64.exe`（第三轮最终重打包，约 16.27 MB，SHA-256 `DDEAEBA5…BF0F08E`）：按当前用户安装到 `%LOCALAPPDATA%\Programs\Shijing`，**无需管理员权限/UAC/证书信任**；自带 VC++ 运行库；创建开始菜单快捷方式与卸载项；可选桌面快捷方式；可选把拾景加入 JPG/PNG/GIF/WebP/AVIF/HEIF/BMP/TIFF/ICO 等图片的“打开方式”（不修改默认图片查看器）；卸载保留 `%LOCALAPPDATA%\Shijing` 下的收藏/历史/缩略图缓存。`tests\setup-test.ps1` 已实际验证静默安装→校验文件/注册表/快捷方式→启动已安装程序→静默卸载清理，**29/29 通过**。详细说明与静默参数见 [docs/INSTALLER.md](docs/INSTALLER.md)。
 
 MSIX 作为可选分发格式仍保留（`docs/MSIX.md`）；其实际安装需管理员信任证书，本会话未完成。
 
@@ -107,7 +123,9 @@ MSIX 作为可选分发格式仍保留（`docs/MSIX.md`）；其实际安装需�
 | `↑` `↓` | — | 上下移动焦点（按行） |
 | `Home` `End` | 第一张 / 最后一张 | 首项 / 末项 |
 | `Enter` | — | 打开焦点项并回单图 |
-| `G` | 进入网格并聚焦当前项 | 回单图（当前选中项不变） |
+| `G` | 原位展开/收拢切换网格与单图 | 回单图（当前选中项不变） |
+| `B` | 显示/隐藏底部胶片带（快看按需展开） | — |
+| `H` | 显示/隐藏全部辅助界面（自动沉浸/唤醒） | — |
 | `1` / 双击图片 / 点击倍率 | 适应 ↔ 100% | — |
 | `0` / 点击「适应」 | 适应并居中 | — |
 | `+` / `-` / 滚轮 | 以指针或中心缩放；`+/-` 步进 1.3 倍 | `Ctrl+滚轮` 调列宽 96–280 DIP |
@@ -116,10 +134,11 @@ MSIX 作为可选分发格式仍保留（`docs/MSIX.md`）；其实际安装需�
 | `Tab` / `Shift+Tab` | 在可交互控件间移动焦点（对话框内循环） | 同左 |
 | `Ctrl+O` / `Ctrl+Shift+O` | 打开图片 / 打开文件夹 | 同左 |
 | `Ctrl+D` | 收藏 / 取消收藏当前真实目录（临时列表禁用） | 同左 |
-| `I` | 基础信息面板（网格模式跟随焦点项） | 同左 |
+| `Ctrl+,` | 打开设置 | 同左 |
+| `I` | 图片信息检查器（点击字段复制；网格模式跟随焦点项） | 同左 |
 | `F11` | 全屏 / 退出全屏 | 同左 |
 | `F5` | 重新枚举并核实版本 | 刷新后保持焦点位置 |
-| `Esc` | 关信息 → 退全屏 → 自由缩放回适应；快看直接关窗 | 关信息 → 退全屏 → 回单图 |
+| `Esc` | 关倍率菜单 → 关信息 → 退全屏 → 中断转场/返回自适应（从网格进入时回到网格）；快看依次关闭信息/全屏后关窗 | 关信息 → 退全屏 → 打开选中项/返回 |
 
 ## 测试与验收
 
@@ -129,18 +148,20 @@ MSIX 作为可选分发格式仍保留（`docs/MSIX.md`）；其实际安装需�
 2. **WicDecodeTest**：8 方向 JPEG/PNG、透明预乘、伪扩展名、伪/截断/坏块、预算/取消，新增 BMP/ICO/GIF/TIFF/WebP/AVIF/HEIC 静图与 GIF/WebP/APNG 动画逐帧合成/时长/循环/海报策略/Fit 缩放；**506 项检查**。
 3. **StorageTests**：迁移 001 逐字校验、约束、WAL、收藏/别名/置顶/重排、进度新旧写入、关闭/清除历史与纪元、重连、Unicode；**44 用例 / 1650 项检查**。
 4. **CacheTests**：磁盘缩略图缓存原子替换/校验和/损坏删除/LRU/禁用启用/清空/扫描/并发，FrameCache LRU，BudgetTracker，空闲策略；**18 tests / 789 checks**。
-5. **UI 集成**（`tools\ui-test.ps1`）：启动真实 WinUI 3 窗口，自动化通道驱动；**23 个场景 / 249 项检查**（T01–T06、T07–T12 M2/M3 收尾、T13A–D 动画播放、T14A/B 磁盘缓存与空闲裁剪、设置/只读校验）。
+5. **UI 集成**（`tools\ui-test.ps1`）：启动真实 WinUI 3 窗口，自动化通道驱动；**23 个场景 / 249 项检查**（T01–T06、T07–T12 M2/M3 收尾、T13A–D 动画播放、T14A/B 磁盘缓存与空闲裁剪、设置/只读校验）。第三轮按新视觉规范更新了四处断言（调色板色值、单图 Tab 下一焦点为“图片信息”、设置面板 Tab 上限 64、T05 滚轮锚点测试先放大到 300% 让图像双向溢出），其余测试意图不变。
+6. **流光真实输入验收**（`tools\fluid-acceptance.ps1`）：`SendInput` 真实鼠标/键盘 + 连续帧截屏；**22/22 项通过**，覆盖网格悬停→单击→双击原位展开（含连续帧）、方向键翻图动画、边缘翻页按钮条件显隐、双击 100%/适应、滚轮指针锚点与倍率 HUD、控制岛悬停展开、4 秒自动沉浸与鼠标恢复、胶片带波浪/拖动扫图、Esc 反向收拢、快速连续导航无错图。最终构建复跑 22/22；收尾阶段曾出现 1 次首步瞬态失败，根因未定位，后续连续多次完整运行全部通过（详见 [PROGRESS.md](docs/PROGRESS.md) 第三轮记录）。
 
 专项验收（本机 2026-12-31，解锁桌面 150% DPI）：
 
 - **真实桌面验收**：12/12 通过（OS 窗口截屏、真实鼠标滚轮/双击/拖动、真实键盘方向键/G/0、高 DPI 画布对齐；见 `out/desktop/`、[docs/PERF.md](docs/PERF.md)）。
-- **万张目录压测**：20 轮，外部首屏 P95 **537.2 ms**（目标 ≤1000 ms 达标；此前版本 851 ms）、应用内首帧 P95 190.0 ms；可见单元 35/池 50；原图只读抽样一致。
-- **性能（解锁桌面、150% DPI、Release）**：WarmSwitch P95 **5.354 ms**（≤50 ms 达标）、FastFlip P95 **6.199 ms** / 外部 162.5 ms（≤200 ms 达标）、ColdOpen 进程入口→首帧 P95 **282 ms**（≤500 ms 达标；外部自动化观测 548 ms 含进程加载前/60 ms 轮询）、真实 60Hz 滚轮 6 s 渲染提交 **59.05Hz**、空闲 PDH 私有工作集 **3.21 MiB**（私有提交 152.9 MiB 含 WinUI 运行时）。
-- **M5 专项**：设备丢失注入恢复 20/20、健壮性 13/13（存储不可用/坏库、多窗口旧历史、关闭历史保收藏进度）、大图预算 22/22（20000×20000 → Detail 5792² `limitedPreview=1`，峰值 WS 581 MiB）、perf-extra 9/9。
-- **Setup 安装包**：`out\setup\Shijing-Setup-0.1.0-x64.exe`（16.13 MB，SHA256 `0A782816…803FC`），按当前用户安装、无需管理员/UAC；`tests\setup-test.ps1` 静默安装→校验→启动已安装程序→静默卸载 **29/29 通过**；说明见 [docs/INSTALLER.md](docs/INSTALLER.md)。
-- **MSIX**：打包/签名/清单/内容/VC++ 运行库/`-SkipSign`/未打包冒烟 11 项通过；实际安装/文件激活/升级/卸载因当前会话非管理员（`0x800B0109`，需 LocalMachine 信任）未完成（可选格式，Setup EXE 已可实机安装），管理员验收命令见 [docs/MSIX.md](docs/MSIX.md)。
+- **流光重构后性能（第三轮 Release，2026-12-31）**：WarmSwitch 应用内 P50/P95 **3.514 / 6.584 ms**、FastFlip **3.922 / 6.665 ms**（外部 143.659 / 160.586 ms）、ColdOpen 应用内 BeginSelection→Present **79.967 / 92.371 ms**、进程入口→首帧 **297 / 375 ms**（≤500 ms 达标；外部自动化观测 540.792 / 611.080 ms）、全部场景 0 错误/0 错图。WarmSwitch 较基线慢约 1.3 ms、ColdOpen 较基线慢约 93 ms，原因与优化见 [PERF.md](docs/PERF.md) 第三轮对照；本轮未重跑 10k 压测/空闲 60s/大图专项（相关核心缓存、解码、虚拟化路径未改）。
+- **万张目录压测（第二轮结果，本轮未重跑）**：20 轮，外部首屏 P95 **537.2 ms**（目标 ≤1000 ms 达标；此前版本 851 ms）、应用内首帧 P95 190.0 ms；可见单元 35/池 50；原图只读抽样一致。
+- **第二轮性能基线（本轮未重跑）**：WarmSwitch P95 **5.354 ms**（≤50 ms 达标）、FastFlip P95 **6.199 ms** / 外部 162.5 ms（≤200 ms 达标）、ColdOpen 进程入口→首帧 P95 **282 ms**（≤500 ms 达标；外部自动化观测 548 ms 含进程加载前/60 ms 轮询）、真实 60Hz 滚轮 6 s 渲染提交 **59.05Hz**、空闲 PDH 私有工作集 **3.21 MiB**（私有提交 152.9 MiB 含 WinUI 运行时）。第三轮对照见上方“流光重构后性能”。
+- **M5 专项（第二轮结果，本轮未重跑）**：设备丢失注入恢复 20/20、健壮性 13/13（存储不可用/坏库、多窗口旧历史、关闭历史保收藏进度）、大图预算 22/22（20000×20000 → Detail 5792² `limitedPreview=1`，峰值 WS 581 MiB）、perf-extra 9/9。
+- **Setup 安装包**：`out\setup\Shijing-Setup-0.1.0-x64.exe`（第三轮最终重打包，16.27 MB，SHA256 `DDEAEBA5899B739AF682318CAA09165B2287C5F197986E5C947DBD422BF0F08E`），按当前用户安装、无需管理员/UAC；`tests\setup-test.ps1` 最终包实测静默安装→校验→启动已安装程序→静默卸载 **29/29 通过**；说明见 [docs/INSTALLER.md](docs/INSTALLER.md)。
+- **MSIX**：第三轮最终重打包并签名 `out\msix\Shijing_0.1.0.0_x64.msix`（25.03 MB，SHA256 `16899538048E80C612F1C171039F798A64B05670E454C7A309050D6EE67D51F2`）；实际安装/文件激活/升级/卸载因当前会话非管理员（`0x800B0109`，需 LocalMachine 信任）未完成（可选格式，Setup EXE 已可实机安装），管理员验收命令见 [docs/MSIX.md](docs/MSIX.md)。
 
-详细证据与逐项状态见 [docs/PROGRESS.md](docs/PROGRESS.md)；性能口径与原始数据见 [docs/PERF.md](docs/PERF.md)；第二轮完整能力见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+详细证据与逐项状态见 [docs/PROGRESS.md](docs/PROGRESS.md)；性能口径与原始数据见 [docs/PERF.md](docs/PERF.md)；第三轮实现说明见 [docs/FLUID_GALLERY.md](docs/FLUID_GALLERY.md)、交接见 [docs/HANDOFF_ROUND3_UI.md](docs/HANDOFF_ROUND3_UI.md)；第二轮完整能力见 [docs/HANDOFF.md](docs/HANDOFF.md)。
 
 ### 截图与离屏验证说明
 

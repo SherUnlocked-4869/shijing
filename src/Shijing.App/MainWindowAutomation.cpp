@@ -342,6 +342,64 @@ void MainWindow::WriteAutomationState() {
     add(L"animationPlayButtonName", animButtons ? (animationPlaying_ ? L"暂停动画" : L"播放动画") : L"");
     add(L"animationQuickPlayButtonVisible", b(animButtons && quickPlayPauseBtn_ && quickPlayPauseBtn_.Visibility() == Visibility::Visible));
     add(L"animationQuickPlayButtonName", animButtons ? (animationPlaying_ ? L"暂停动画" : L"播放动画") : L"");
+    // ---------- 第三轮「流光」状态（只新增字段，旧字段保留） ----------
+    add(L"gridStyle", gridStyleSetting_);
+    add(L"motionPreset", motionPreset_);
+    add(L"reduceMotion", b(motionProfile_.reduce));
+    add(L"glassEnabled", b(glassEnabledSetting_ && palette_.glassEnabled));
+    add(L"ambientEnabled", b(ambientEnabledSetting_));
+    add(L"canvasBackdrop", canvasBackdropSetting_);
+    add(L"viewerHeaderMode", viewerHeaderMode_);
+    add(L"autoHideSeconds", std::to_wstring(autoHideSeconds_));
+    add(L"filmstripMode", filmstripModeSetting_);
+    add(L"filmstripSize", filmstripSizeSetting_);
+    add(L"chromeVisible", b(chromeVisible_));
+    add(L"chromeLayerVisible", b(chromeLayer_ && chromeLayer_.Visibility() == Visibility::Visible));
+    add(L"filmstripOn", b(filmstripOn_));
+    add(L"stripShown", b(stripHost_ && stripHost_.Visibility() == Visibility::Visible));
+    add(L"zoomMenuOpen", b(zoomMenuOpen_));
+    add(L"zoomHudVisible", b(zoomHudPill_ && zoomHudPill_.Visibility() == Visibility::Visible));
+    add(L"zoomIslandVisible", b(controlIsland_ && controlIsland_.Visibility() == Visibility::Visible));
+    add(L"transitionActive", b(transitionActive_));
+    add(L"transitionOpening", b(transitionOpening_));
+    add(L"quickBarShown", b(quickBarShown_));
+    add(L"quickAsBrowser", b(quickAsBrowser_));
+    add(L"viewerCenterTitle", viewerCenterTitle_ ? std::wstring(viewerCenterTitle_.Text().c_str()) : L"");
+    add(L"viewerCenterSub", viewerCenterSub_ ? std::wstring(viewerCenterSub_.Text().c_str()) : L"");
+    add(L"infoVisibleRowCount", std::to_wstring([this]() { int c = 0; for (const auto& kv : infoExtraRows_) if (kv.second && kv.second.Visibility() == Visibility::Visible) ++c; return c; }()));
+    add(L"photoMetaValid", b(photoMeta_.valid));
+    add(L"photoMetaDateTaken", photoMeta_.dateTaken);
+    add(L"photoMetaCamera", photoMeta_.cameraModel);
+    add(L"photoMetaLens", photoMeta_.lensModel);
+    add(L"photoMetaExposure", photoMeta_.exposureTime);
+    add(L"photoMetaFNumber", photoMeta_.fNumber);
+    add(L"photoMetaIso", photoMeta_.iso);
+    add(L"photoMetaFocal", photoMeta_.focalLength);
+    add(L"photoMetaColorSpace", photoMeta_.colorSpace);
+    add(L"photoMetaBitDepth", photoMeta_.bitDepth);
+    add(L"chromeHover", b(chromeHover_));
+    add(L"chromeFocusHold", b(chromeFocusHold_));
+    add(L"dragging", b(dragging_));
+    add(L"inspectorX", infoPanel_ ? std::to_wstring(infoPanel_.ActualWidth()) : L"0");
+    add(L"filmstripWidth", stripHost_ ? std::to_wstring(stripHost_.ActualWidth()) : L"0");
+    add(L"topLeftWidth", topLeftPill_ ? std::to_wstring(topLeftPill_.ActualWidth()) : L"0");
+    add(L"chromeOpacity", topLeftPill_ ? std::to_wstring(topLeftPill_.Opacity()) : L"0");
+    add(L"quickish", b(quickBar_ && quickBar_.Visibility() == Visibility::Visible));
+    add(L"swapPanelVisible", b(swapPanel_ && swapPanel_.Visibility() == Visibility::Visible));
+    add(L"gridHostVisible", b(gridHost_ && gridHost_.Visibility() == Visibility::Visible));
+    add(L"emptyStateVisible", b(emptyState_ && emptyState_.Visibility() == Visibility::Visible));
+    add(L"errorOverlayVisible", b(errorOverlay_ && errorOverlay_.Visibility() == Visibility::Visible));
+    add(L"sidebarVisible", b(sidebarHost_ && sidebarHost_.Visibility() == Visibility::Visible));
+    add(L"infoPanelVisible", b(infoPanel_ && infoPanel_.Visibility() == Visibility::Visible));
+    add(L"chromeLayerHit", b(chromeLayer_ && chromeLayer_.IsHitTestVisible()));
+    add(L"quickBarHeight", quickBar_ ? std::to_wstring(quickBar_.ActualHeight()) : L"0");
+    add(L"viewportImageW", std::to_wstring(viewport_.imageW()));
+    add(L"viewportImageH", std::to_wstring(viewport_.imageH()));
+    add(L"zoomSliderRevealed", b(zoomSliderRevealed_));
+    add(L"zoomSliderWidth", zoomSlider_ ? std::to_wstring(zoomSlider_.Width()) : L"0");
+    add(L"sideNavVisible", b(sideNavVisible_));
+    add(L"prevOpacity", prevBtn_ ? std::to_wstring(prevBtn_.Opacity()) : L"0");
+    add(L"nextOpacity", nextBtn_ ? std::to_wstring(nextBtn_.Opacity()) : L"0");
     try { writeAllUtf8(std::filesystem::path(automationDir_) / L"state.txt", toUtf8(s)); } catch (...) {}
 }
 
@@ -547,6 +605,60 @@ void MainWindow::ExecuteAutomationCommand(int seq, const std::wstring& line) {
             OnGridOpen(idx);
             CompleteAutomationCommand(seq, true, L""); return;
         }
+        if (cmd == L"set_grid_style") {
+            int style = 0;
+            if (arg == L"aspect") style = 1; else if (arg == L"file") style = 2; else if (arg == L"immersive") style = 0;
+            else style = std::clamp(std::stoi(arg), 0, 2);
+            SetGridViewStyle(style, true);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_motion") {
+            if (arg != L"fluid" && arg != L"balanced" && arg != L"speed") { CompleteAutomationCommand(seq, false, L"bad motion"); return; }
+            motionPreset_ = arg;
+            SaveFluidString("fluid.motionPreset", motionPreset_);
+            ApplyMotionPreferences();
+            if (dialogOpen_ && dialogKind_ == DialogKind::Settings) BuildSettingsDialog();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"toggle_filmstrip") { ToggleFilmstrip(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"set_reduce_motion") {
+            if (arg != L"0" && arg != L"1") { CompleteAutomationCommand(seq, false, L"bad reduce motion flag"); return; }
+            reduceMotionSetting_ = (arg == L"1");
+            SaveFluidBool("fluid.reduceMotion", reduceMotionSetting_);
+            ApplyMotionPreferences();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"open_settings") { OpenSettings(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"set_chrome") {
+            if (arg != L"0" && arg != L"1") { CompleteAutomationCommand(seq, false, L"bad chrome flag"); return; }
+            chromeVisible_ = (arg == L"1");
+            UpdateChromeState(chromeVisible_, false);
+            if (chromeTimer_) chromeTimer_.Stop();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_canvas_backdrop") {
+            if (arg != L"auto" && arg != L"cinema" && arg != L"lightbox" && arg != L"ambient") { CompleteAutomationCommand(seq, false, L"bad backdrop"); return; }
+            canvasBackdropSetting_ = arg;
+            SaveFluidString("fluid.canvasBackdrop", arg);
+            ApplyBackdropPreferences();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_glass") {
+            glassEnabledSetting_ = (arg == L"1");
+            SaveFluidBool("fluid.glassEnabled", glassEnabledSetting_);
+            ApplyMotionPreferences();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_ambient") {
+            ambientEnabledSetting_ = (arg == L"1");
+            SaveFluidBool("fluid.ambientEnabled", ambientEnabledSetting_);
+            ApplyBackdropPreferences();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"zoom_menu_open") { OpenZoomMenu(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"zoom_menu_close") { CloseZoomMenu(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"quick_to_gallery") { EnterGalleryFromQuickLook(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"wake_chrome") { WakeChrome(true); CompleteAutomationCommand(seq, true, L""); return; }
         if (cmd == L"sort") {
             std::wistringstream iss(arg); std::wstring field, desc; iss >> field >> desc;
             shijing::SortSpec spec{};

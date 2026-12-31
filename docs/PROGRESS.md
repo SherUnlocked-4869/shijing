@@ -90,3 +90,105 @@
 - **MSIX 最终打包**：`tools/package.ps1 -Configuration Release -Version 0.1.0.0 -SkipBuild` 生成 24.86 MB 签名包（SHA256 `5BC4D2DA…3216E`，exe `6E6E1F41…EA2AC7`）；非管理员 `tests/msix-test.ps1` 11 pass / 0 fail / 1 skip（exit 2，`0x800B0109`，环境阻塞）；未安装残留，默认 `.png` 关联未变。管理员验收命令见 `docs/MSIX.md`。
 - **Setup 安装包（实机安装交付）**：`tools/build-setup.ps1 -Configuration Release -Version 0.1.0 -SkipBuild` 生成 `out\setup\Shijing-Setup-0.1.0-x64.exe`（16,917,103 B / 16.13 MB，SHA256 `0A782816190DBFD484679BAB36F2E6BB50866BC05BCFB8183B20CF3C11F803FC`）；按当前用户安装（`%LOCALAPPDATA%\Programs\Shijing`），含 VC++ 运行库、图标、开始菜单/卸载项、可选桌面快捷方式与“打开方式”注册，不修改默认图片查看器。`tests/setup-test.ps1` 实测静默安装→校验→启动已安装程序（首帧/标题/网格）→静默卸载，**29 项全部通过**，无系统残留。详见 `docs/INSTALLER.md`。
 - **未闭环**：仅管理员权限下的 MSIX 安装/文件激活/升级/卸载（T16 管理员部分，可选；Setup EXE 已可直接实机安装）；其余环境/人工项见 HANDOFF 第 0/9 节。
+
+---
+
+## 第三轮「流光 Fluid Gallery」收尾记录（2026-12-31）
+
+### 1. 完成范围
+
+第三轮将 UI/UX 整体重构为“照片优先”的沉浸式本地相册；底层仍为 C++20 / C++/WinRT / WinUI 3 / Windows App SDK 2.3.9 / D3D11+Direct2D / WIC / SQLite，不引入 Electron、WebView2 主界面或新框架。
+
+- **设计系统**：浅色 `#F5F5F7` / 画布 `#EEEEF0` / 主文字 `#1D1D1F` / 强调 `#007AFF`，深色 `#161618` / `#101012` / `#F5F5F7` / `#0A84FF`；高对比度；`bg:glass/glasssoft/glasssolid` 角色与 `AcrylicBrush` 玻璃，关闭玻璃/高对比度/极速/减少动态时自动实体降级；圆角/间距/断点/字号 Token；动效预设（灵动/均衡/极速）、`reduceMotion` 与系统动画检测。
+- **应用外壳与照片墙**：悬浮磨砂侧栏（默认 218 DIP、184–320 可调、真实封面、轻量选中底板）；顶栏胶囊与图库操作组；沉浸/原始比例/文件三样式虚拟化网格（4 DIP 间距、7 DIP 圆角、24 DIP 边距、无卡片底）；悬停 1.015×+渐变+文件名上浮（关闭常显时悬停仍显示）；选中细环；Ctrl+滚轮指针锚定密度与 220ms 重排补间；800 DIP 以下侧栏转抽屉遮罩。
+- **单图 / 快看**：照片铺满窗口；顶部左/中/右玻璃胶囊；自动沉浸（2/4/8 秒/永不，默认 4 秒）与鼠标唤醒；左右边缘条件显隐翻页按钮；控制岛悬停展开缩放滑杆、点击展开倍率菜单（适应/实际/25–400%/自定义 10–800%）；滚轮指针锚点与 800ms 倍率 HUD；双击 230ms 聚焦 100%（原点整数对齐）/再次双击适应；首尾 8 DIP 回弹；快看单底部胶囊 1.8 秒隐藏、B 展开胶片带、Esc 顺序关信息/全屏后关窗、“在图库中打开”保留当前文件。
+- **核心转场与胶片带**：XAML 短生命周期覆盖层 + 真实画布交接的原位展开/反向收拢（330/290ms），支持中途 Esc 中断与目标缺失/自由缩放/极速/减少动态降级；翻图 4% 位移+淡入 160ms、快速输入防堆积；动态磁吸胶片带（Dock 波浪、比重、拖动 120 DIP 预览、1:1 拖动扫图、当前居中/首尾停靠）。
+- **检查器 / 设置 / 辅助**：玻璃信息检查器（基本/拍摄/专业、点击复制、网格焦点跟随、窄窗底部抽屉）；真实 EXIF/XMP/ICC 只读读取；双栏分组设置（外观/浏览/动效/存储与隐私/快捷键；`fluid.*` 键持久化，不改 SQLite 结构）；环境光/影院/灯箱/中性背景；透明底纹；欢迎页叠层照片图形+真实最近封面；拖放遮罩、延迟加载、错误卡、右键菜单；B/H/Ctrl+, 快捷键。
+- **画布与渲染修复**：`CanvasRenderer` 的 Fit/Detail 缩小帧改为按源像素矩形绘制，解决大图适屏时只绘部分区域露底/棋盘格；环境光边缘采样 + D2D 线性渐变；离屏快照同步。
+
+### 2. 主要代码与文件
+
+- 新增：`FluidChromeUi.cpp`、`MainWindowMotion.cpp`、`MainWindowTransitions.cpp`、`Ui/FluidDesign.h/.cpp`、`Imaging/PhotoMetadata.h/.cpp`。
+- 重构/接线：`MainWindow.h/.cpp`、`MainWindowInput.cpp`、`MainWindowLibrary.cpp`、`MainWindowUi.cpp`、`MainWindowAutomation.cpp`、`Rendering/CanvasRenderer.h/.cpp`、`Ui/Theme.h/.cpp`、`Widgets/ImageGrid.h/.cpp`、`Widgets/ThumbnailStrip.h/.cpp`、`Widgets/Thumbnail.h`、`pch.h`。
+- 自动化与验证脚本：更新 `tools/ui-test.ps1`（4 处断言/前置按新规范调整，测试意图保留）；新增 `tools/fluid-acceptance.ps1`、`tools/fluid-visual-common.ps1`。
+- 文档：新增 `docs/FLUID_GALLERY.md`、`docs/HANDOFF_ROUND3_UI.md`、`docs/screenshots/fluid/`（39 个 JPEG，含 3 张逐帧联系表）；更新 `README.md`、`docs/HANDOFF.md`（历史归档标注）、`docs/PERF.md`、本文件。
+- **未修改用户未跟踪的 `docs/UI&UX设计.md`**；未提交、未推送。
+
+### 3. 构建与自动化测试（最终）
+
+- Release x64 构建成功（0 error），日志 `out/logs/build-Release-final.log`；Debug x64 构建成功（0 error），日志 `out/logs/build-Debug-final.log`。最终产物：`out/Release/x64/app/Shijing.App.exe`、`out/Debug/x64/app/Shijing.App.exe`。
+- `tools/test.ps1 -Configuration Release` 与 `-Configuration Debug` 在关闭修复后均 5/5 套件通过（日志 `out/logs/final-test-Release.txt`、`final-test-Debug.txt` 及各套件 `out/logs/*-<Config>.log`）：
+
+| 套件 | Release | Debug | 结果 |
+| --- | --- | --- | --- |
+| CoreTests | PASS | PASS | 3/3 CTest 通过（既有 1095 项检查口径） |
+| WicDecodeTest | PASS | PASS | 506 checks 通过 |
+| StorageTests | PASS | PASS | 8/8 CTest；44 用例 / 1650 checks |
+| CacheTests | PASS | PASS | 18 tests / 789 checks |
+| UiIntegration | PASS | PASS | **23 场景 / 249 项，249 通过，0 失败** |
+
+- UI 断言调整（未削弱原测试意图）：调色板新色值；单图 Tab 下一焦点由“单图视图”改为“图片信息”；设置对话框 Tab 循环/查找上限 14/18→64；T05 滚轮锚点测试先 `zoom 300` 使图像双向溢出。
+
+### 4. 物理输入验收（`tools/fluid-acceptance.ps1`）
+
+- 最终构建复跑 **22/22 通过**，日志 `out/logs/fluid-acceptance-final.txt`，截图/连续帧位于 `out/fluid-acceptance/`（成功快照 `out/fluid-acceptance-ok/`）。脚本使用 `SendInput` 绝对移动 + ±1px 相对抖动（让 WinUI 收到真实 PointerMoved/悬停/拖动）、真实按键/滚轮、`CopyFromScreen` 连续帧；覆盖：①悬停/仅选中/双击原位展开 ②右方向键翻图帧/左右边缘按钮条件显隐 ③双击 100% 原点对齐、再次双击适应、真实滚轮 1.15× 与越过居中阶段后的指针锚点（≤1.5 px）、HUD 800ms 淡出 ④控制岛悬停展开/收拢、4 秒自动沉浸与鼠标恢复 ⑤胶片带悬停波浪与按住向左拖动扫图（主画布一致）⑥Esc 反向收拢、9 次快速右方向键无迟到错图。
+- **首步瞬态失败（未闭环，如实记录）**：收尾时曾出现 1 次首步失败——单击正确选中第 3 张（连续帧可见选中环），随后双击未展开；自动化等待 6 秒超时，状态为 `grid=1, selectedIndex=14, presentedName=alpha.png`。为定位临时在 `ImageGrid` 的 Click/DoubleTapped、`bindCell`、`StartOpenFromGrid`、网格选择回调加日志后，正常路径全部显示 `GridClick idx=2` 两次、`GridDouble idx=2`、`StartOpenFromGrid index=2`。此后临时日志已移除；**失败事件后累计连续 20 次完整验收均为 22/22**（17 次带临时/诊断日志，3 次最终无日志构建），另有 12 次隔离双击复现全部通过。根因未定位，不将其列为已解决；日志与批量记录见 `out/logs/fluid-accept-loop*.txt`、`fluid-accept-loopB-*.txt`、`fluid-acceptance-final.txt`。
+
+### 5. 收尾定位并修复：关闭窗口后进程滞留约 10 秒
+
+- **现象**：真实点击关闭（或自动化 `quit`）后窗口立即消失，但 `Shijing.App.exe` 进程继续存在约 9.6–10.2 秒才退出；期间 CPU 不再增长（空闲等待）。这导致 `tests/setup-test.ps1` 静默卸载时删除被占用的主程序/运行库，出现 2 项残留失败（27/29）。对照第二轮基线二进制（`out/bench-app-baseline/Shijing.App.exe`）同一关闭流程仅 161 ms，确认是第三轮回归。
+- **定位**：在 `OnClosed` 各步骤与析构函数加临时时间戳日志后，`OnClosed` 全部清理仅 13–16 ms，`~MainWindow` 也立即返回；阻塞发生在成员析构阶段。逐行定位到 `ThumbnailStrip::~ThumbnailStrip()` 的 `root_.ReleasePointerCaptures()`：在窗口关闭/销毁阶段调用该 API 会让 WinUI 等待约 10 秒；在其前一行（`timer_ = nullptr`）日志仍正常，调用后即无后续日志。
+- **修复**：`ThumbnailStrip` 析构不再调用 `ReleasePointerCaptures`（捕获应由框架随窗口销毁清理），保留停止/释放自身的 `DispatcherQueueTimer`。同时将 `ProgressRing` 改为常量 `IsActive(false)`，在 `UpdateLoadingChip` 中先统一停止、仅 `ChipMode::Spinner` 时 `IsActive(true)`（避免隐藏的进度环继续运行无限动画）。
+- **验证**：最终 Release 构建在欢迎页/单图/网格/快看四种启动状态下 `quit` 后进程退出耗时 **199 / 208 / 192 / 187 ms**（`WaitForExit` 实测）；`tests/setup-test.ps1` 对最终 Setup 包 **29/29 通过**（静默安装→校验→启动已安装程序→静默卸载清理）；修复后 Release 与 Debug 完整测试套件再次 5/5 通过，最终物理验收再次 22/22。
+
+### 6. 额外实机验证（最终 Release，150% DPI 虚拟显示适配器）
+
+- 视觉：浅/深照片墙、沉浸/原始比例/文件三样式、悬停（含常显文件名关闭时悬停显示）、选中环、单图工具栏/沉浸/控制岛展开/倍率菜单/100%/胶片带悬停与拖动预览与主画布一致；展开 9 帧、翻图 5 帧、收拢 9 帧连续帧。
+- 状态与主题：高对比度（玻璃实体化）、极速模式（转场关闭、无玻璃）、减少动态设置与持久化、环境光/影院/灯箱背景、透明 PNG（棋盘格）、动画 GIF（4 帧加载、播放按钮）、损坏文件错误卡、全屏 F11、欢迎页（无侧栏，真实最近封面）。
+- 窄窗：500 DIP 网格（2 列、侧栏抽屉、overlay）、500 DIP 单图、360 DIP 单图与检查器底部抽屉；窄窗抽屉打开时真实 Acrylic 模糊可见。
+- 检查器/设置：EXIF 日期 `2024-05-06 07:08:09`、相机 `Sony ILCE-7M4`、镜头 `FE 50mm F1.8`、ISO 100、sRGB、8 位/通道在状态中读到；曝光时间、光圈、焦距在该 Pillow 样张上为空（未伪造，字段不显示）。设置修改 `gridStyle=aspect, motion=fluid, backdrop=ambient, glass=0, reduceMotion=1` 后重启仍保持。
+- 快看：真实 `CopyFromScreen` 采集到就绪工具栏、1.8 秒后自动隐藏（自动化 `quickBarVisible=0`）、“B”展开胶片带、`quick_to_gallery` 转换为图库且保留当前 `exif-dog.jpg`、恢复侧栏（`sidebarOpen=1`）。旧离屏/RTB 快看截图（`20–23`）经检查不含 SwapChainPanel 照片，已从文档剔除并用新实采图替换。
+
+### 7. 性能（最终 Release，详见 `docs/PERF.md` 第三轮对照）
+
+- WarmSwitch（100 样本，150% DPI）：应用内 P50/P95 **3.514 / 6.584 ms**（本轮基线 3.045 / 5.302；目标 P95≤50），外部 125.272 / 156.361 ms，100% 缓存命中、0 错误。
+- FastFlip（30 样本）：应用内 **3.922 / 6.665 ms**（第二轮 4.571 / 6.199；目标 P95≤200），外部 143.659 / 160.586 ms，0 错误；本轮两次摘要报告 DPI=100%（其余环境相同），口径已注明。
+- ColdOpen（30 样本，150% DPI）：应用内 BeginSelection→Present **79.967 / 92.371 ms**（第二轮 68.915 / 74.447）；进程入口→首帧 **297 / 375 ms**（首测 375 / 453；优化后 P95≤500 达标）；外部自动化观测 540.792 / 611.080 ms（口径含进程加载前与轮询，>500）。优化为调色板签名相同时跳过重复应用主题。
+- 本机 10,000 张目录压测、空闲 60 秒、20000×20000 大图专项本轮未重跑；相关解码/缓存/虚拟化主路径未改。
+
+### 8. 截图归档与文档
+
+- `docs/screenshots/fluid/` 共 **39 个 JPEG**：浅/深照片墙、原始比例、文件样式、悬停、返回网格、单图工具栏/沉浸/深色/100%/倍率菜单/控制岛/胶片带波浪与拖动、快看（就绪/自动隐藏/胶片带/转入图库）、检查器、设置浅/深、欢迎页、高对比度、环境光/影院/灯箱、500/360 DIP 窄窗与抽屉、全屏、透明 PNG、GIF、错误卡、极速模式，以及原位展开 9 帧、翻图 5 帧、反向收拢 9 帧三张联系表。
+- 文档已在 README 与 `FLUID_GALLERY.md` 引用并校验全部本地链接存在（65 个截图链接、0 缺失）；`FLUID_GALLERY.md` 第 9 节含分组图库。
+
+### 9. 打包（最终 Release）
+
+- Setup：`tools/build-setup.ps1 -Configuration Release -Version 0.1.0 -SkipBuild` 成功；`out/setup/Shijing-Setup-0.1.0-x64.exe` 16.27 MB，SHA-256 `DDEAEBA5899B739AF682318CAA09165B2287C5F197986E5C947DBD422BF0F08E`；`tests/setup-test.ps1` **29/29 通过**（日志 `out/logs/setup-build-final.txt`、`setup-test-final.txt`）。
+- MSIX：`tools/package.ps1 -Configuration Release -Version 0.1.0.0 -SkipBuild` 成功；`out/msix/Shijing_0.1.0.0_x64.msix` 25.03 MB，SHA-256 `16899538048E80C612F1C171039F798A64B05670E454C7A309050D6EE67D51F2`，签名 CN=ShijingDev。管理员安装/文件激活/升级/卸载未在本轮重新尝试（当前会话非管理员，沿用第二轮环境限制与 `docs/MSIX.md` 命令）。
+
+### 10. 已知限制与未闭环项
+
+1. **物理验收首步瞬态失败**（前述）：1 次后未复现，根因未定位；保留日志证据与连续 20 次通过记录，不作为已解决。
+2. **拍摄信息字段**：曝光时间、光圈、焦距在自生成 Pillow 样张上未读出（为空不显示）；需真实相机原图复测 `PhotoMetadata`。
+3. **触控板/触屏手势**未实现或未在真实硬件验证；侧栏选中底板不滑动；全屏用 AppWindow 原生切换无自绘补间；胶片带拖动 1:1 无速度加速。
+4. **未测环境**：多显示器跨 100/150/200% DPI、120–144Hz、真实 Narrator/系统高对比度开关、真实 Acrylic 在关闭/高对比度/极速下的系统级降级仅经状态/截图验证（系统“跟随系统”动画逻辑已实现，真系统切换未测）。
+5. **本轮未重跑**：万张压测、空闲 60 秒、大图专项；MSIX 管理员安装验收。
+6. **测试素材**：`out/ui/fluid-photos` 的公共摄影图与生成的 `exif-dog.jpg` 仅用于本地验证，不随仓库/安装包分发。
+
+### 11. 工作区状态
+
+- 未提交、未推送；`docs/UI&UX设计.md`（用户未跟踪）未修改。
+- 新增未跟踪：`docs/FLUID_GALLERY.md`、`docs/HANDOFF_ROUND3_UI.md`、`docs/screenshots/fluid/`、`src/Shijing.App/FluidChromeUi.cpp`、`MainWindowMotion.cpp`、`MainWindowTransitions.cpp`、`Imaging/PhotoMetadata.*`、`Ui/FluidDesign.*`、`tools/fluid-acceptance.ps1`、`tools/fluid-visual-common.ps1`。
+- 修改跟踪：`README.md`、`docs/HANDOFF.md`、`docs/PERF.md`、本文件、`src/Shijing.App/*`（见 `git status`）、`tools/ui-test.ps1`。
+
+### 12. 复现命令
+
+```powershell
+.\tools\build.ps1 -Configuration Release -Platform x64
+.\tools\test.ps1 -Configuration Release
+.\tools\test.ps1 -Configuration Debug
+pwsh -File .\tools\fluid-acceptance.ps1 -Configuration Release -PhotosDir out\ui\fluid-photos
+.\tools\build-setup.ps1 -Configuration Release -Version 0.1.0 -SkipBuild
+.\tests\setup-test.ps1
+.\tools\package.ps1 -Configuration Release -Version 0.1.0.0 -SkipBuild
+```

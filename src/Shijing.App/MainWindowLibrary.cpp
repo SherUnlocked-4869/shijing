@@ -8,20 +8,30 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <thread>
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
+using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
 using namespace winrt::Microsoft::UI::Xaml::Input;
 using namespace winrt::Microsoft::UI::Xaml::Automation;
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::ApplicationModel::DataTransfer;
 using namespace shijing::storage;
 using namespace shijing::ui;
+using namespace shijing::ui::fluid;
 
 namespace {
 GridLength Px(double v) { return GridLength(v, GridUnitType::Pixel); }
+GridLength Star() { return GridLength(1.0, GridUnitType::Star); }
+StackPanel MakeStackInline(bool horizontal, double spacing) {
+    StackPanel sp;
+    sp.Orientation(horizontal ? Orientation::Horizontal : Orientation::Vertical);
+    sp.Spacing(spacing);
+    return sp;
+}
 void AddRow(Grid const& g, GridLength h) { RowDefinition r; r.Height(h); g.RowDefinitions().Append(r); }
 void AddCol(Grid const& g, GridLength w) { ColumnDefinition c; c.Width(w); g.ColumnDefinitions().Append(c); }
 
@@ -88,7 +98,10 @@ void MainWindow::InitStorage() {
     if (themeSetting_ != L"light" && themeSetting_ != L"dark") themeSetting_ = L"system";
     backgroundSetting_ = utf8ToWide(settings_.background);
     if (backgroundSetting_ != L"white" && backgroundSetting_ != L"black") backgroundSetting_ = L"checkerboard";
-    sidebarWidthDip_ = std::clamp(settings_.sidebarWidthDip, 168.0, 320.0);
+    // 新默认悬浮侧栏约 218 DIP；若旧库已有宽度设置则原样保留并夹紧到新范围。
+    const bool hasSavedSidebar = store_.getSetting("sidebarWidthDip", &err).has_value();
+    sidebarWidthDip_ = std::clamp(hasSavedSidebar ? settings_.sidebarWidthDip : 218.0, 184.0, 320.0);
+    LoadFluidSettings();
     UpdateSidebarLayout();
     historyOperationEpoch_ = settings_.historyEpoch;
     try {
@@ -97,7 +110,7 @@ void MainWindow::InitStorage() {
         else root_.RequestedTheme(ElementTheme::Default);
     } catch (...) {}
     startupRestoreDir_.reset();
-    if (settings_.lastBrowserFolderId.has_value()) {
+    if (restoreProgressSetting_ && settings_.lastBrowserFolderId.has_value()) {
         if (auto rec = store_.findFolderById(*settings_.lastBrowserFolderId, &err)) startupRestoreDir_ = rec->path;
     }
     RefreshSidebarData();
@@ -251,25 +264,41 @@ void MainWindow::UpdateFolderCount() {
 
 // ============================================================ 侧栏
 
+
 void MainWindow::BuildSidebar() {
     sidebarHost_ = Border{};
-    sidebarHost_.Width(184);
-    sidebarHost_.HorizontalAlignment(HorizontalAlignment::Left);
-    sidebarHost_.VerticalAlignment(VerticalAlignment::Stretch);
-    sidebarHost_.BorderThickness(Thickness{ 0, 0, 1, 0 });
-    sidebarHost_.Tag(box_value(hstring(L"bg:sidebar|bd:border")));
-    sidebarHost_.Background(makeBrush(palette_.sidebar));
-    sidebarHost_.BorderBrush(makeBrush(palette_.border));
+    sidebarHost_.Width(218);
+    sidebarHost_.CornerRadius(CornerRadius{ kSidebarRadius, kSidebarRadius, kSidebarRadius, kSidebarRadius });
+    sidebarHost_.BorderThickness(Thickness{ 1, 1, 1, 1 });
+    sidebarHost_.BorderBrush(makeBrush(palette_.glassStroke));
+    sidebarHost_.Background(makeGlassBrush(palette_, 1));
+    sidebarHost_.Tag(box_value(hstring(L"bg:glasssoft|bd:glassstroke")));
+    sidebarHost_.Padding(Thickness{ 0, 0, 0, 0 });
 
     Grid layout;
     AddRow(layout, GridLength(0.0, GridUnitType::Auto));
     AddRow(layout, GridLength(1.0, GridUnitType::Star));
     AddRow(layout, GridLength(0.0, GridUnitType::Auto));
 
-    Border header;
-    header.Padding(Thickness{ 16, 14, 12, 8 });
-    TextBlock appTitle = makeText(L"图库", 12, L"fg:muted", true);
-    header.Child(appTitle);
+    // 顶部身份区：克制的小标记，不与顶部悬浮胶囊争夺注意力。
+    Grid header;
+    header.Padding(Thickness{ 16, 16, 12, 8 });
+    AddCol(header, GridLength(0.0, GridUnitType::Auto));
+    AddCol(header, GridLength(1.0, GridUnitType::Star));
+    Border mark;
+    mark.Width(24); mark.Height(24);
+    mark.CornerRadius(CornerRadius{ 7, 7, 7, 7 });
+    mark.Background(makeBrush(palette_.accent));
+    mark.Tag(box_value(hstring(L"bg:accent")));
+    auto markIcon = makeGlyphIcon(L"\uE8B9", 13, L"fg:onaccent");
+    markIcon.HorizontalAlignment(HorizontalAlignment::Center);
+    markIcon.VerticalAlignment(VerticalAlignment::Center);
+    mark.Child(markIcon);
+    header.Children().Append(mark);
+    auto appTitle = makeText(L"图库", 14, L"fg:primary", true);
+    appTitle.Margin(Thickness{ 8, 0, 0, 0 });
+    Grid::SetColumn(appTitle, 1);
+    header.Children().Append(appTitle);
     Grid::SetRow(header, 0);
     layout.Children().Append(header);
 
@@ -278,11 +307,35 @@ void MainWindow::BuildSidebar() {
     scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
     scroller.VerticalScrollMode(ScrollMode::Enabled);
     StackPanel content;
-    content.Padding(Thickness{ 8, 4, 8, 10 });
+    content.Padding(Thickness{ 9, 4, 9, 12 });
     content.Spacing(2);
 
+    auto makeQuickAction = [&](const wchar_t* glyph, const wchar_t* label, const wchar_t* automation, std::function<void()> action) {
+        Button b;
+        b.HorizontalAlignment(HorizontalAlignment::Stretch);
+        b.HorizontalContentAlignment(HorizontalAlignment::Left);
+        b.Height(36);
+        b.MinHeight(36);
+        b.Padding(Thickness{ 10, 5, 10, 5 });
+        b.CornerRadius(CornerRadius{ 10, 10, 10, 10 });
+        b.BorderThickness(Thickness{ 0, 0, 0, 0 });
+        b.Background(makeBrush(withAlpha(palette_.primary, 0)));
+        b.Tag(box_value(hstring(L"bg:transparent|fg:primary")));
+        StackPanel sp = MakeStackInline(true, 9);
+        sp.VerticalAlignment(VerticalAlignment::Center);
+        sp.Children().Append(makeGlyphIcon(glyph, 17, L"fg:primary"));
+        sp.Children().Append(makeText(label, 13, L"fg:primary"));
+        b.Content(sp);
+        setAutomationName(b, automation);
+        b.UseSystemFocusVisuals(true);
+        b.Click([action = std::move(action)](auto&&, auto&&) { action(); });
+        return b;
+    };
+    content.Children().Append(makeQuickAction(L"\uE8E5", L"打开图片", L"打开图片", [this]() { OpenImagePicker(); }));
+    content.Children().Append(makeQuickAction(L"\uE838", L"打开文件夹", L"打开文件夹", [this]() { OpenFolderPicker(); }));
+
     TextBlock favHeader = makeText(L"收藏", 11.5, L"fg:secondary", true);
-    favHeader.Margin(Thickness{ 8, 2, 8, 4 });
+    favHeader.Margin(Thickness{ 10, 14, 8, 4 });
     content.Children().Append(favHeader);
     favListPanel_ = StackPanel{};
     favListPanel_.Spacing(2);
@@ -294,7 +347,7 @@ void MainWindow::BuildSidebar() {
     content.Children().Append(favEmptyHint_);
 
     recentHeader_ = makeText(L"最近访问", 11.5, L"fg:secondary", true);
-    recentHeader_.Margin(Thickness{ 8, 14, 8, 4 });
+    recentHeader_.Margin(Thickness{ 10, 14, 8, 4 });
     content.Children().Append(recentHeader_);
     recentListPanel_ = StackPanel{};
     recentListPanel_.Spacing(2);
@@ -310,28 +363,23 @@ void MainWindow::BuildSidebar() {
     layout.Children().Append(scroller);
 
     Border footer;
-    footer.BorderThickness(Thickness{ 0, 1, 0, 0 });
-    footer.Tag(box_value(hstring(L"bd:border")));
-    footer.BorderBrush(makeBrush(palette_.border));
-    footer.Padding(Thickness{ 8, 8, 8, 8 });
+    footer.Padding(Thickness{ 9, 8, 9, 10 });
     Button settingsBtn;
     settingsBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     settingsBtn.HorizontalContentAlignment(HorizontalAlignment::Left);
     settingsBtn.Padding(Thickness{ 10, 8, 10, 8 });
     settingsBtn.MinHeight(38);
-    settingsBtn.CornerRadius(CornerRadius{ 7, 7, 7, 7 });
+    settingsBtn.CornerRadius(CornerRadius{ 10, 10, 10, 10 });
     settingsBtn.BorderThickness(Thickness{ 0, 0, 0, 0 });
     settingsBtn.Background(makeBrush(withAlpha(palette_.primary, 0)));
-    StackPanel sp;
-    sp.Orientation(Orientation::Horizontal);
-    sp.Spacing(9);
-    auto gear = makeGlyphIcon(L"\uE713", 15, L"fg:primary");
-    sp.Children().Append(gear);
+    settingsBtn.Tag(box_value(hstring(L"bg:transparent|fg:primary")));
+    StackPanel sp = MakeStackInline(true, 9);
+    sp.VerticalAlignment(VerticalAlignment::Center);
+    sp.Children().Append(makeGlyphIcon(L"\uE713", 16, L"fg:primary"));
     sp.Children().Append(makeText(L"设置", 13, L"fg:primary"));
     settingsBtn.Content(sp);
-    setRole(settingsBtn, L"bg:transparent|fg:primary");
     setAutomationName(settingsBtn, L"设置");
-    setToolTip(settingsBtn, L"设置与快捷键");
+    setToolTip(settingsBtn, L"设置与快捷键 (Ctrl+,)");
     settingsBtn.UseSystemFocusVisuals(true);
     AutomationProperties::SetHelpText(settingsBtn, hstring(L"打开设置与快捷键"));
     settingsBtn.Click([this](auto&&, auto&&) { OpenSettings(); });
@@ -339,17 +387,16 @@ void MainWindow::BuildSidebar() {
     Grid::SetRow(footer, 2);
     layout.Children().Append(footer);
 
-    // 右缘拖动调节柄：按下/移动/释放（含捕获丢失）实时改宽，释放时持久化。
     Grid host;
     host.Children().Append(layout);
     sidebarGrip_ = Border{};
-    sidebarGrip_.Width(8);
+    sidebarGrip_.Width(9);
     sidebarGrip_.HorizontalAlignment(HorizontalAlignment::Right);
     sidebarGrip_.VerticalAlignment(VerticalAlignment::Stretch);
-    sidebarGrip_.Background(makeBrush(withAlpha(palette_.primary, 2)));
+    sidebarGrip_.Background(makeBrush(withAlpha(palette_.primary, 1)));
     sidebarGrip_.Tag(box_value(hstring(L"bg:transparent")));
     AutomationProperties::SetName(sidebarGrip_, hstring(L"调整侧栏宽度"));
-    AutomationProperties::SetHelpText(sidebarGrip_, hstring(L"按住左右拖动调整侧栏宽度（168–320 DIP），松开后保存"));
+    AutomationProperties::SetHelpText(sidebarGrip_, hstring(L"按住左右拖动调整侧栏宽度（184–320 DIP），松开后保存"));
     sidebarGrip_.PointerPressed([this](auto&&, PointerRoutedEventArgs const& e) {
         if (sidebarOverlay_ || sidebarResizing_ || !root_) return;
         const auto pt = e.GetCurrentPoint(root_);
@@ -363,7 +410,7 @@ void MainWindow::BuildSidebar() {
     sidebarGrip_.PointerMoved([this](auto&&, PointerRoutedEventArgs const& e) {
         if (!sidebarResizing_ || e.Pointer().PointerId() != sidebarResizePointerId_ || !root_) return;
         const auto pt = e.GetCurrentPoint(root_);
-        const double next = std::clamp(sidebarResizeStartWidth_ + (pt.Position().X - sidebarResizeStartX_), 168.0, 320.0);
+        const double next = std::clamp(sidebarResizeStartWidth_ + (pt.Position().X - sidebarResizeStartX_), 184.0, 320.0);
         SetSidebarWidthDip(next, false);
         e.Handled(true);
     });
@@ -388,36 +435,33 @@ void MainWindow::BuildSidebar() {
 }
 
 void MainWindow::UpdateSidebarLayout() {
-    if (!bodyGrid_ || !sidebarHost_) return;
+    if (!sidebarHost_) return;
     const bool quick = QuickLook();
-    const bool narrow = rootWidthDip_ <= 660.0;
+    const bool narrow = rootWidthDip_ < 800.0;
     if (narrow && !sidebarNarrowInitialized_) {
         sidebarNarrowInitialized_ = true;
-        sidebarOpen_ = false;
+        if (!viewerModeActive_ && !quick) sidebarOpen_ = false;
     }
-    sidebarOverlay_ = narrow && !quick;
+    if (!narrow) sidebarNarrowInitialized_ = false;
+    sidebarOverlay_ = narrow;
     const bool visible = !quick && sidebarOpen_;
+    sidebarHost_.HorizontalAlignment(HorizontalAlignment::Left);
+    sidebarHost_.VerticalAlignment(VerticalAlignment::Stretch);
+    sidebarHost_.Margin(Thickness{ 12, 64, 0, 12 });
+    sidebarHost_.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+    if (sidebarGrip_) sidebarGrip_.Visibility((visible && !narrow) ? Visibility::Visible : Visibility::Collapsed);
+    if (sidebarScrim_) sidebarScrim_.Visibility((visible && narrow) ? Visibility::Visible : Visibility::Collapsed);
     if (narrow) {
-        bodyGrid_.ColumnDefinitions().GetAt(0).Width(GridLength(0.0, GridUnitType::Pixel));
-        bodyGrid_.ColumnDefinitions().GetAt(1).Width(GridLength(1.0, GridUnitType::Star));
-        Grid::SetColumnSpan(sidebarHost_, 2);
-        sidebarHost_.HorizontalAlignment(HorizontalAlignment::Left);
-        sidebarHost_.Width(268);
-        sidebarHost_.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
-        if (sidebarGrip_) sidebarGrip_.Visibility(Visibility::Collapsed);
-        if (sidebarScrim_) sidebarScrim_.Visibility((visible && !quick) ? Visibility::Visible : Visibility::Collapsed);
-        Canvas::SetZIndex(sidebarHost_, 10);
-        if (sidebarScrim_) Canvas::SetZIndex(sidebarScrim_, 9);
+        sidebarHost_.Width(std::min(286.0, std::max(224.0, rootWidthDip_ - 24.0)));
+        Canvas::SetZIndex(sidebarHost_, 21);
+        if (sidebarScrim_) Canvas::SetZIndex(sidebarScrim_, 20);
     } else {
-        bodyGrid_.ColumnDefinitions().GetAt(0).Width(GridLength(visible ? sidebarWidthDip_ : 0.0, GridUnitType::Pixel));
-        bodyGrid_.ColumnDefinitions().GetAt(1).Width(GridLength(1.0, GridUnitType::Star));
-        Grid::SetColumnSpan(sidebarHost_, 1);
-        sidebarHost_.HorizontalAlignment(HorizontalAlignment::Stretch);
-        sidebarHost_.Width(std::numeric_limits<double>::quiet_NaN());
-        sidebarHost_.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
-        if (sidebarGrip_) sidebarGrip_.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
-        if (sidebarScrim_) sidebarScrim_.Visibility(Visibility::Collapsed);
-        Canvas::SetZIndex(sidebarHost_, 0);
+        sidebarHost_.Width(sidebarWidthDip_);
+        Canvas::SetZIndex(sidebarHost_, 21);
+    }
+    if (gridHost_) {
+        const double leftInset = (gridMode_ && visible && !narrow) ? (sidebarWidthDip_ + 24.0) : 0.0;
+        gridHost_.Margin(Thickness{ leftInset, 54.0, 0.0, 0.0 });
     }
 }
 
@@ -425,7 +469,10 @@ void MainWindow::ToggleSidebar() {
     if (QuickLook()) return;
     NoteUserActivity();
     sidebarOpen_ = !sidebarOpen_;
+    if (sidebarHost_) sidebarHost_.Opacity(1);
+    if (sidebarScrim_) sidebarScrim_.Opacity(1);
     UpdateSidebarLayout();
+    if (sidebarOpen_) WakeChrome(false);
     FocusMain();
 }
 
@@ -436,12 +483,12 @@ Grid MainWindow::BuildSidebarRow(const FolderRecord& record, bool isFavorite) {
     const std::wstring key = LibraryStore::normalizePathKey(record.path);
 
     Grid row;
-    row.Height(36);
-    row.Margin(Thickness{ 0, 1, 0, 1 });
+    row.Height(42);
+    row.Margin(Thickness{ 0, 2, 0, 2 });
     row.AllowDrop(isFavorite);
     AddCol(row, GridLength(isFavorite ? 14.0 : 0.0, GridUnitType::Pixel));
     AddCol(row, GridLength(3.0, GridUnitType::Pixel));
-    AddCol(row, GridLength(24.0, GridUnitType::Pixel));
+    AddCol(row, GridLength(34.0, GridUnitType::Pixel));
     AddCol(row, GridLength(1.0, GridUnitType::Star));
     AddCol(row, GridLength(0.0, GridUnitType::Auto));
     AddCol(row, GridLength(28.0, GridUnitType::Pixel));
@@ -475,7 +522,7 @@ Grid MainWindow::BuildSidebarRow(const FolderRecord& record, bool isFavorite) {
     hit.HorizontalAlignment(HorizontalAlignment::Stretch);
     hit.VerticalAlignment(VerticalAlignment::Stretch);
     hit.Padding(Thickness{ 0, 0, 0, 0 });
-    hit.CornerRadius(CornerRadius{ 7, 7, 7, 7 });
+    hit.CornerRadius(CornerRadius{ 11, 11, 11, 11 });
     hit.BorderThickness(Thickness{ 0, 0, 0, 0 });
     hit.Background(makeBrush(current ? palette_.selected : withAlpha(palette_.primary, 0)));
     setRole(hit, current ? L"bg:selected|fg:primary" : L"bg:transparent|fg:primary");
@@ -533,21 +580,72 @@ Grid MainWindow::BuildSidebarRow(const FolderRecord& record, bool isFavorite) {
     accent.Background(makeBrush(palette_.accent));
     accent.Tag(box_value(hstring(L"bg:accent")));
     accent.IsHitTestVisible(false);
-    accent.Visibility(current ? Visibility::Visible : Visibility::Collapsed);
+    accent.Visibility(Visibility::Collapsed);
     Grid::SetColumn(accent, 1);
     row.Children().Append(accent);
 
-    auto folderIcon = makeGlyphIcon(L"\uE8B7", 15, current ? L"fg:accent" : L"fg:secondary");
+    Border cover;
+    cover.Width(30); cover.Height(30);
+    cover.CornerRadius(CornerRadius{ 8, 8, 8, 8 });
+    cover.Background(makeBrush(palette_.subtle));
+    cover.VerticalAlignment(VerticalAlignment::Center);
+    cover.HorizontalAlignment(HorizontalAlignment::Center);
+    cover.IsHitTestVisible(false);
+    Grid coverGrid;
+    auto folderIcon = makeGlyphIcon(offline ? L"\uE7BA" : L"\uE8B7", 14, offline ? L"fg:muted" : L"fg:secondary");
     folderIcon.HorizontalAlignment(HorizontalAlignment::Center);
     folderIcon.VerticalAlignment(VerticalAlignment::Center);
     folderIcon.IsHitTestVisible(false);
-    Grid::SetColumn(folderIcon, 2);
-    row.Children().Append(folderIcon);
+    coverGrid.Children().Append(folderIcon);
+    Image coverImage;
+    coverImage.Stretch(Stretch::UniformToFill);
+    coverImage.IsHitTestVisible(false);
+    auto cachedCover = folderCovers_.find(key);
+    if (cachedCover != folderCovers_.end() && cachedCover->second) {
+        coverImage.Source(cachedCover->second);
+        folderIcon.Opacity(0);
+    }
+    coverGrid.Children().Append(coverImage);
+    cover.Child(coverGrid);
+    Grid::SetColumn(cover, 2);
+    row.Children().Append(cover);
+    if (!offline && cachedCover == folderCovers_.end() && folderCoverPending_.find(key) == folderCoverPending_.end() && folderCoverPending_.size() < 24) {
+        folderCoverPending_.insert(key);
+        const std::wstring coverPath = record.path;
+        auto weak = get_weak();
+        auto queue = dispatcher_;
+        try {
+            std::thread([weak, queue, coverPath, key, folderIcon]() {
+                auto snap = shijing::app::enumerateFolder(coverPath, 0, 0, shijing::SortSpec{}, 0);
+                if (!snap.complete || snap.entries.empty()) {
+                    queue.TryEnqueue([weak, key]() { if (auto self = weak.get()) self->folderCoverPending_.erase(key); });
+                    return;
+                }
+                auto entry = snap.entries.front();
+                queue.TryEnqueue([weak, entry, key, folderIcon]() {
+                    auto self = weak.get();
+                    if (!self) return;
+                    self->RequestThumbnail(entry, 128, 128, [weak, key, folderIcon](SoftwareBitmapSource src, double) {
+                        auto s = weak.get();
+                        if (!s) return;
+                        s->folderCoverPending_.erase(key);
+                        if (src) {
+                            s->folderCovers_.insert_or_assign(key, src);
+                            if (!s->gridMode_ && s->emptyKind_ == EmptyKind::Initial) s->RefreshEmptyRecentCovers();
+                            else if (s->sidebarHost_ && s->sidebarHost_.Visibility() == Visibility::Visible) s->RebuildSidebar();
+                        }
+                    });
+                });
+            }).detach();
+        } catch (...) {
+            folderCoverPending_.erase(key);
+        }
+    }
 
-    auto name = makeText(displayName.empty() ? record.path : displayName, 13, current ? L"fg:accent" : (offline ? L"fg:muted" : L"fg:primary"), current);
+    auto name = makeText(displayName.empty() ? record.path : displayName, 13, offline ? L"fg:muted" : L"fg:primary", current);
     name.TextTrimming(TextTrimming::CharacterEllipsis);
     name.HorizontalAlignment(HorizontalAlignment::Stretch);
-    name.Margin(Thickness{ 4, 0, 6, 0 });
+    name.Margin(Thickness{ 2, 0, 6, 0 });
     name.IsHitTestVisible(false);
     Grid::SetColumn(name, 3);
     row.Children().Append(name);
@@ -866,7 +964,7 @@ void MainWindow::RelinkFavoriteWithPicker(const FolderRecord& record) {
 
 void MainWindow::SetSidebarWidthDip(double dip, bool persist) {
     if (!std::isfinite(dip)) return;
-    const double next = std::clamp(dip, 168.0, 320.0);
+    const double next = std::clamp(dip, 184.0, 320.0);
     sidebarWidthDip_ = next;
     UpdateSidebarLayout();
     if (persist) {
@@ -1052,66 +1150,129 @@ void MainWindow::CloseDialog() {
     FocusMain();
 }
 
+
 void MainWindow::BuildSettingsDialog() {
     if (!dialogBody_) return;
     dialogBody_.Children().Clear();
     diskCacheStatsText_ = nullptr;
+    dialogBody_.Spacing(14);
 
+    // 头部：关闭按钮是可视树中的第一个可交互控件（自动化验收与焦点约束依赖此顺序）。
     Grid header;
     AddCol(header, GridLength(1.0, GridUnitType::Star));
     AddCol(header, GridLength(0.0, GridUnitType::Auto));
-    auto title = makeText(L"设置", 20, L"fg:primary", true);
-    header.Children().Append(title);
+    StackPanel headText = MakeStackInline(false, 1);
+    headText.Children().Append(makeText(L"设置", 22, L"fg:primary", true));
+    auto sub = makeText(L"外观、浏览与动效均即时生效并保存在本机", 12, L"fg:secondary");
+    headText.Children().Append(sub);
+    header.Children().Append(headText);
     auto close = makeIconButton(L"\uE711", L"关闭设置", L"关闭 (Esc)", 32, 14);
+    close.CornerRadius(CornerRadius{ 16, 16, 16, 16 });
     close.Click([this](auto&&, auto&&) { CloseDialog(); });
     Grid::SetColumn(close, 1);
     header.Children().Append(close);
     dialogBody_.Children().Append(header);
 
-    auto sectionTitle = [&](const wchar_t* text, double topMargin = 6.0) {
-        auto tb = makeText(text, 12.5, L"fg:accent", true);
-        tb.Margin(Thickness{ 0, topMargin, 0, 0 });
-        dialogBody_.Children().Append(tb);
+    const bool narrow = rootWidthDip_ < 760.0;
+    StackPanel leftCol = MakeStackInline(false, 12);
+    StackPanel rightCol = MakeStackInline(false, 12);
+    auto rebuild = [this]() {
+        auto weak = get_weak();
+        dispatcher_.TryEnqueue([weak]() { if (auto self = weak.get()) { self->BuildSettingsDialog(); } });
     };
-    auto segmented = [&](const wchar_t* label, std::initializer_list<std::pair<std::wstring, std::wstring>> options,
+
+    auto addGroup = [&](StackPanel& column, const wchar_t* title, const wchar_t* subtitle) {
+        Border group = Border{};
+        group.CornerRadius(CornerRadius{ 16, 16, 16, 16 });
+        group.BorderThickness(Thickness{ 1, 1, 1, 1 });
+        group.BorderBrush(makeBrush(palette_.border));
+        group.Background(makeBrush(withAlpha(palette_.card, 0xB8)));
+        group.Tag(box_value(hstring(L"bg:card|bd:border")));
+        group.Padding(Thickness{ 16, 13, 16, 12 });
+        StackPanel inner = MakeStackInline(false, 5);
+        inner.Children().Append(makeText(title, 14, L"fg:primary", true));
+        if (subtitle && subtitle[0]) {
+            auto d = makeText(subtitle, 11.5, L"fg:secondary");
+            d.TextWrapping(TextWrapping::Wrap);
+            inner.Children().Append(d);
+        }
+        StackPanel content = MakeStackInline(false, 4);
+        content.Margin(Thickness{ 0, 4, 0, 0 });
+        inner.Children().Append(content);
+        group.Child(inner);
+        column.Children().Append(group);
+        return content;
+    };
+
+    auto segmented = [&](StackPanel& parent, const wchar_t* label, std::initializer_list<std::pair<std::wstring, std::wstring>> options,
                          const std::wstring& current, std::function<void(const std::wstring&)> onPick) {
         Grid row;
-        row.Margin(Thickness{ 0, 2, 0, 2 });
-        AddCol(row, GridLength(132.0, GridUnitType::Pixel));
-        AddCol(row, GridLength(1.0, GridUnitType::Star));
+        row.Margin(Thickness{ 0, 3, 0, 3 });
+        AddCol(row, GridLength(narrow ? 104.0 : 112.0, GridUnitType::Pixel));
+        AddCol(row, Star());
         auto lab = makeText(label, 13, L"fg:primary");
+        lab.TextWrapping(TextWrapping::Wrap);
         row.Children().Append(lab);
-        StackPanel sp;
-        sp.Orientation(Orientation::Horizontal);
-        sp.Spacing(4);
+        StackPanel sp = MakeStackInline(true, 4);
+        sp.VerticalAlignment(VerticalAlignment::Center);
         for (const auto& [value, text] : options) {
             Button b;
-            b.Padding(Thickness{ 12, 6, 12, 6 });
+            b.Padding(Thickness{ 11, 5, 11, 5 });
             b.MinHeight(32);
-            b.CornerRadius(CornerRadius{ 6, 6, 6, 6 });
+            b.CornerRadius(CornerRadius{ 10, 10, 10, 10 });
             b.BorderThickness(Thickness{ 1, 1, 1, 1 });
             const bool active = (value == current);
-            b.Background(makeBrush(active ? palette_.accent : palette_.subtle));
-            b.Foreground(makeBrush(active ? palette_.onAccent : palette_.primary));
+            b.Background(makeBrush(active ? palette_.selected : withAlpha(palette_.card, 0)));
+            b.Foreground(makeBrush(active ? palette_.accent : palette_.primary));
             b.BorderBrush(makeBrush(active ? palette_.accent : palette_.border));
             b.Content(box_value(hstring(text)));
             setAutomationName(b, text);
             b.UseSystemFocusVisuals(true);
             AutomationProperties::SetHelpText(b, hstring(L"立即应用此选项"));
-            b.Click([this, value, onPick](auto&&, auto&&) {
+            b.Click([this, value, onPick, rebuild](auto&&, auto&&) {
                 onPick(value);
-                auto weak = get_weak();
-                dispatcher_.TryEnqueue([weak]() { if (auto self = weak.get()) self->BuildSettingsDialog(); });
+                rebuild();
             });
             sp.Children().Append(b);
         }
         Grid::SetColumn(sp, 1);
         row.Children().Append(sp);
-        dialogBody_.Children().Append(row);
+        parent.Children().Append(row);
     };
 
-    sectionTitle(L"外观");
-    segmented(L"主题", { { L"system", L"跟随系统" }, { L"light", L"浅色" }, { L"dark", L"深色" } }, themeSetting_,
+    auto toggleRow = [&](StackPanel& parent, const wchar_t* label, const wchar_t* desc, bool value,
+                         const std::wstring& automationName, std::function<void(bool)> onChanged) {
+        Grid row;
+        row.Margin(Thickness{ 0, 3, 0, 3 });
+        AddCol(row, Star());
+        AddCol(row, GridLength(0.0, GridUnitType::Auto));
+        StackPanel text = MakeStackInline(false, 1);
+        text.Children().Append(makeText(label, 13, L"fg:primary"));
+        auto d = makeText(desc, 11.5, L"fg:secondary");
+        d.TextWrapping(TextWrapping::Wrap);
+        text.Children().Append(d);
+        row.Children().Append(text);
+        ToggleSwitch toggle;
+        toggle.IsOn(value);
+        toggle.MinWidth(0);
+        toggle.OnContent(box_value(hstring(L"开")));
+        toggle.OffContent(box_value(hstring(L"关")));
+        toggle.VerticalAlignment(VerticalAlignment::Center);
+        setAutomationName(toggle, automationName);
+        toggle.UseSystemFocusVisuals(true);
+        AutomationProperties::SetHelpText(toggle, hstring(desc));
+        toggle.Toggled([this, toggle, onChanged](auto&&, auto&&) {
+            if (!dialogOpen_) return;
+            onChanged(toggle.IsOn());
+        });
+        Grid::SetColumn(toggle, 1);
+        row.Children().Append(toggle);
+        parent.Children().Append(row);
+    };
+
+    // ---------------- 左栏：外观 / 浏览 ----------------
+    StackPanel appearance = addGroup(leftCol, L"外观", L"跟随系统主题与材质，保持照片为视觉中心。");
+    segmented(appearance, L"主题", { { L"system", L"跟随系统" }, { L"light", L"浅色" }, { L"dark", L"深色" } }, themeSetting_,
         [this](const std::wstring& v) {
             themeSetting_ = v;
             if (storeReady_) { std::string e; store_.setTheme(wideToUtf8(v), &e); }
@@ -1122,119 +1283,191 @@ void MainWindow::BuildSettingsDialog() {
             } catch (...) {}
             ApplyThemeToUi();
         });
-    segmented(L"透明区域", { { L"checkerboard", L"棋盘格" }, { L"white", L"白色" }, { L"black", L"黑色" } }, backgroundSetting_,
+    segmented(appearance, L"网格样式", { { L"0", L"沉浸" }, { L"1", L"原始比例" }, { L"2", L"文件" } },
+        gridStyleSetting_ == L"aspect" ? L"1" : (gridStyleSetting_ == L"file" ? L"2" : L"0"),
+        [this](const std::wstring& v) { SetGridViewStyle(v == L"1" ? 1 : (v == L"2" ? 2 : 0), true); });
+    toggleRow(appearance, L"显示文件名", L"在照片墙中常显文件名；悬停仍会显示轻量标题。", showFilenamesSetting_, L"显示文件名",
+        [this](bool on) { showFilenamesSetting_ = on; SaveFluidBool("fluid.showFilenames", on); ApplyMotionPreferences(); });
+    toggleRow(appearance, L"玻璃效果", L"关闭或系统禁用透明效果时使用实体面板，保证对比度与可读性。", glassEnabledSetting_, L"玻璃效果",
+        [this](bool on) { glassEnabledSetting_ = on; SaveFluidBool("fluid.glassEnabled", on); ApplyMotionPreferences(); });
+    toggleRow(appearance, L"智能环境光", L"仅从边缘颜色生成柔和背景光，不改动照片像素；透明图片默认关闭。", ambientEnabledSetting_, L"智能环境光",
+        [this](bool on) { ambientEnabledSetting_ = on; SaveFluidBool("fluid.ambientEnabled", on); ApplyBackdropPreferences(); });
+    segmented(appearance, L"画布背景", { { L"auto", L"自动" }, { L"cinema", L"影院" }, { L"lightbox", L"灯箱" }, { L"ambient", L"环境光" } }, canvasBackdropSetting_,
+        [this](const std::wstring& v) {
+            canvasBackdropSetting_ = v;
+            SaveFluidString("fluid.canvasBackdrop", v);
+            ApplyBackdropPreferences();
+        });
+    segmented(appearance, L"透明区域", { { L"checkerboard", L"棋盘格" }, { L"white", L"白色" }, { L"black", L"黑色" } }, backgroundSetting_,
         [this](const std::wstring& v) {
             backgroundSetting_ = v;
             if (storeReady_) { std::string e; store_.setBackground(wideToUtf8(v), &e); }
             if (hasCurrentFrame_) RenderCanvasNow();
         });
 
-    sectionTitle(L"浏览记录");
-    Grid historyRow;
-    AddCol(historyRow, GridLength(1.0, GridUnitType::Star));
-    AddCol(historyRow, GridLength(0.0, GridUnitType::Auto));
-    StackPanel historyText;
-    historyText.Spacing(2);
-    historyText.Children().Append(makeText(L"记录最近访问", 13, L"fg:primary"));
-    auto hd = makeText(L"关闭后不再保存非收藏目录的进度，收藏的文件夹不受影响。", 12, L"fg:secondary");
-    hd.TextWrapping(TextWrapping::Wrap);
-    historyText.Children().Append(hd);
-    historyRow.Children().Append(historyText);
-    ToggleSwitch toggle;
-    toggle.IsOn(settings_.historyEnabled);
-    toggle.MinWidth(0);
-    toggle.OnContent(box_value(hstring(L"开")));
-    toggle.OffContent(box_value(hstring(L"关")));
-    toggle.VerticalAlignment(VerticalAlignment::Center);
-    setAutomationName(toggle, L"记录最近访问");
-    toggle.UseSystemFocusVisuals(true);
-    AutomationProperties::SetHelpText(toggle, hstring(L"关闭后不再保存非收藏目录的进度；收藏的文件夹和进度不受影响"));
-    AutomationProperties::SetLabeledBy(toggle, historyText.Children().GetAt(0).as<UIElement>());
-    toggle.Toggled([this, toggle](auto&&, auto&&) {
-        if (!storeReady_ || !dialogOpen_) return;
-        const bool on = toggle.IsOn();
-        if (on == settings_.historyEnabled) return;
-        SetHistoryEnabledFromUi(on);
-    });
-    Grid::SetColumn(toggle, 1);
-    historyRow.Children().Append(toggle);
-    dialogBody_.Children().Append(historyRow);
+    StackPanel browsing = addGroup(leftCol, L"浏览", L"默认行为、胶片带与自动隐藏时间。");
+    segmented(browsing, L"默认打开", { { L"grid", L"照片墙" }, { L"single", L"单图" } }, defaultOpenMode_,
+        [this](const std::wstring& v) { defaultOpenMode_ = v; SaveFluidString("fluid.defaultOpenMode", v); });
+    segmented(browsing, L"默认缩放", { { L"fit", L"适应窗口" }, { L"actual", L"100%" } }, defaultZoomSetting_,
+        [this](const std::wstring& v) { defaultZoomSetting_ = v; SaveFluidString("fluid.defaultZoom", v); });
+    segmented(browsing, L"滚轮行为", { { L"anchor", L"指针锚点" }, { L"fine", L"精细缩放" } }, wheelModeSetting_,
+        [this](const std::wstring& v) { wheelModeSetting_ = v; SaveFluidString("fluid.wheelMode", v); });
+    toggleRow(browsing, L"浏览位置记忆", L"关闭后不再读取或写入各文件夹进度；收藏与已保存进度仍保留。", restoreProgressSetting_, L"浏览位置记忆",
+        [this](bool on) { restoreProgressSetting_ = on; SaveFluidBool("fluid.restoreProgress", on); });
+    segmented(browsing, L"自动隐藏", { { L"2", L"2 秒" }, { L"4", L"4 秒" }, { L"8", L"8 秒" }, { L"0", L"从不" } },
+        std::to_wstring(autoHideSeconds_),
+        [this](const std::wstring& v) {
+            try { autoHideSeconds_ = std::clamp(std::stoi(v), 0, 30); } catch (...) { autoHideSeconds_ = 4; }
+            SaveFluidString("fluid.autoHideSeconds", std::to_wstring(autoHideSeconds_));
+            WakeChrome(false);
+        });
+    segmented(browsing, L"胶片带显示", { { L"always", L"始终" }, { L"hidden", L"按 B 显示" } }, filmstripModeSetting_,
+        [this](const std::wstring& v) { filmstripModeSetting_ = v; filmstripTempShown_ = false; SaveFluidString("fluid.filmstripMode", v); UpdateFilmstripChrome(); });
+    segmented(browsing, L"胶片带大小", { { L"small", L"小" }, { L"medium", L"中" }, { L"large", L"大" } }, filmstripSizeSetting_,
+        [this](const std::wstring& v) { filmstripSizeSetting_ = v; SaveFluidString("fluid.filmstripSize", v); ApplyMotionPreferences(); });
 
-    sectionTitle(L"磁盘缩略图缓存");
-    Grid diskRow;
-    AddCol(diskRow, GridLength(1.0, GridUnitType::Star));
-    AddCol(diskRow, GridLength(0.0, GridUnitType::Auto));
-    StackPanel diskText;
-    diskText.Spacing(2);
-    diskText.Children().Append(makeText(L"缓存缩略图像素到本机磁盘", 13, L"fg:primary"));
-    const std::wstring diskStatsLine = DiskCacheStatsLine();
-    diskCacheStatsText_ = makeText(diskStatsLine.c_str(), 12, L"fg:secondary");
-    diskText.Children().Append(diskCacheStatsText_);
-    auto diskHint = makeText(L"只写入 LOCALAPPDATA\\Shijing\\thumbnails，原图保持只读；默认上限 512 MiB。", 12, L"fg:muted");
-    diskHint.TextWrapping(TextWrapping::Wrap);
-    diskText.Children().Append(diskHint);
-    diskRow.Children().Append(diskText);
-    ToggleSwitch diskToggle;
+    // ---------------- 右栏：动效 / 存储与隐私 / 快捷键 ----------------
+    StackPanel motion = addGroup(rightCol, L"动效", L"所有动效均可被新操作打断或接管，不阻塞翻图与打开。");
+    segmented(motion, L"动效预设", { { L"fluid", L"灵动" }, { L"balanced", L"均衡" }, { L"speed", L"极速" } }, motionPreset_,
+        [this](const std::wstring& v) {
+            motionPreset_ = v;
+            SaveFluidString("fluid.motionPreset", motionPreset_);
+            ApplyMotionPreferences();
+        });
+    auto presetDesc = makeText(motionPresetDescription(motionPreset_), 11.5, L"fg:secondary");
+    presetDesc.TextWrapping(TextWrapping::Wrap);
+    presetDesc.Margin(Thickness{ 0, 2, 0, 4 });
+    motion.Children().Append(presetDesc);
+    toggleRow(motion, L"减少动态效果", L"关闭照片展开、翻图位移与波浪放大，仅保留必要的即时反馈。", reduceMotionSetting_, L"减少动态效果",
+        [this](bool on) { reduceMotionSetting_ = on; SaveFluidBool("fluid.reduceMotion", on); ApplyMotionPreferences(); });
+    toggleRow(motion, L"跟随系统动画设置", L"系统关闭「显示动画」时自动减少动态效果。", followSystemMotion_, L"跟随系统动画设置",
+        [this](bool on) { followSystemMotion_ = on; SaveFluidBool("fluid.followSystemMotion", on); ApplyMotionPreferences(); });
+
+    StackPanel storage = addGroup(rightCol, L"存储与隐私", L"仅保存在本机；原图目录只读，不收集或上传任何内容。");
+    toggleRow(storage, L"记录最近访问", L"关闭后不再保存非收藏目录的进度，收藏的文件夹不受影响。", settings_.historyEnabled, L"记录最近访问",
+        [this](bool on) { SetHistoryEnabledFromUi(on); });
     const bool diskAvailable = thumbDiskCache_ && thumbDiskCache_->ready();
-    diskToggle.IsOn(diskAvailable && thumbDiskCache_->enabled());
-    diskToggle.IsEnabled(diskAvailable);
-    diskToggle.MinWidth(0);
-    diskToggle.OnContent(box_value(hstring(L"开")));
-    diskToggle.OffContent(box_value(hstring(L"关")));
-    diskToggle.VerticalAlignment(VerticalAlignment::Center);
-    setAutomationName(diskToggle, L"磁盘缩略图缓存");
-    diskToggle.UseSystemFocusVisuals(true);
-    AutomationProperties::SetHelpText(diskToggle, hstring(L"关闭后不读取也不写入缩略图缓存；已缓存文件保留，再次开启时重建索引"));
-    AutomationProperties::SetLabeledBy(diskToggle, diskText.Children().GetAt(0).as<UIElement>());
-    diskToggle.Toggled([this, diskToggle](auto&&, auto&&) {
-        if (!dialogOpen_) return;
-        (void)SetDiskCacheEnabledFromUi(diskToggle.IsOn());
-    });
-    Grid::SetColumn(diskToggle, 1);
-    diskRow.Children().Append(diskToggle);
-    dialogBody_.Children().Append(diskRow);
-    StackPanel diskActions;
-    diskActions.Orientation(Orientation::Horizontal);
-    diskActions.Spacing(8);
+    toggleRow(storage, L"磁盘缩略图缓存", L"只写入 LOCALAPPDATA\\Shijing\\thumbnails，默认上限 512 MiB。", diskAvailable && thumbDiskCache_->enabled(), L"磁盘缩略图缓存",
+        [this](bool on) { (void)SetDiskCacheEnabledFromUi(on); });
+    diskCacheStatsText_ = makeText(DiskCacheStatsLine().c_str(), 11.5, L"fg:secondary");
+    diskCacheStatsText_.TextWrapping(TextWrapping::Wrap);
+    diskCacheStatsText_.Margin(Thickness{ 0, 0, 0, 4 });
+    storage.Children().Append(diskCacheStatsText_);
+    StackPanel storageActions = MakeStackInline(true, 7);
+    storageActions.Margin(Thickness{ 0, 2, 0, 2 });
     auto clearDiskCache = MakeSecondaryDialogButton(L"\uE74D", L"清空磁盘缓存", L"清空磁盘缩略图缓存");
     clearDiskCache.IsEnabled(diskAvailable);
-    clearDiskCache.Click([this](auto&&, auto&&) { (void)ClearThumbnailDiskCache(); });
-    diskActions.Children().Append(clearDiskCache);
-    dialogBody_.Children().Append(diskActions);
-
-    StackPanel actionRow;
-    actionRow.Orientation(Orientation::Horizontal);
-    actionRow.Spacing(8);
+    clearDiskCache.Click([this, rebuild](auto&&, auto&&) { (void)ClearThumbnailDiskCache(); rebuild(); });
     auto clearHistory = MakeSecondaryDialogButton(L"\uE81C", L"清除浏览历史", L"清除浏览历史");
     clearHistory.IsEnabled(storeReady_);
-    clearHistory.Click([this](auto&&, auto&&) {
-        ClearHistoryFromUi();
-    });
-    actionRow.Children().Append(clearHistory);
+    clearHistory.Click([this, rebuild](auto&&, auto&&) { ClearHistoryFromUi(); rebuild(); });
     auto clearCache = MakeSecondaryDialogButton(L"\uE74D", L"清空内存缓存", L"清空内存缓存");
     clearCache.Click([this](auto&&, auto&&) {
         CacheClear();
         thumbSources_.clear();
+        thumbAspects_.clear();
         thumbLru_.clear();
+        folderCovers_.clear();
         ShowToast(L"已清空内存缓存，收藏与设置未受影响");
     });
-    actionRow.Children().Append(clearCache);
-    dialogBody_.Children().Append(actionRow);
+    storageActions.Children().Append(clearDiskCache);
+    storageActions.Children().Append(clearHistory);
+    storage.Children().Append(storageActions);
+    StackPanel storageActions2 = MakeStackInline(true, 7);
+    storageActions2.Margin(Thickness{ 0, 0, 0, 2 });
+    storageActions2.Children().Append(clearCache);
+    storage.Children().Append(storageActions2);
+    auto privacy = makeText(L"拾景不联网、不上传图片，也不修改原图；关闭或清除历史不影响收藏的文件夹与独立进度。", 11.5, L"fg:muted");
+    privacy.TextWrapping(TextWrapping::Wrap);
+    privacy.Margin(Thickness{ 0, 4, 0, 0 });
+    storage.Children().Append(privacy);
 
-    sectionTitle(L"快捷键");
-    auto shortcuts = makeText(L"← / → 翻图　↑ / ↓ 网格移动　Enter 打开　G 单图↔网格\n1 适应↔100%　0 适应并居中　+ / - 缩放　滚轮以指针为锚点缩放\n双击图片切换适应与 100%　I 图片信息　F11 全屏　F5 刷新\nCtrl+O 打开图片　Ctrl+Shift+O 打开文件夹　Ctrl+D 收藏当前文件夹\nEsc 逐层关闭信息、全屏、网格或返回适应", 12, L"fg:secondary");
-    shortcuts.TextWrapping(TextWrapping::Wrap);
-    shortcuts.LineHeight(20);
-    dialogBody_.Children().Append(shortcuts);
+    StackPanel shortcuts = addGroup(rightCol, L"快捷键", L"键盘与鼠标习惯保持 Windows 原生效率。");
+    auto shortcutText = makeText(
+        L"← / →  上一张 / 下一张        Home / End  首张 / 末张\n"
+        L"↑ / ↓  网格移动        Enter  打开选中照片\n"
+        L"G  照片墙 ↔ 单图        B  显示 / 隐藏胶片带\n"
+        L"H  显示 / 隐藏辅助界面        I  图片信息\n"
+        L"0  适应窗口        1  适应 ↔ 100%        + / -  缩放\n"
+        L"F11  全屏        Space  播放 / 暂停动画\n"
+        L"Ctrl+O  打开图片        Ctrl+Shift+O  打开文件夹\n"
+        L"Ctrl+D  收藏当前文件夹        Ctrl+,  设置\n"
+        L"Esc  逐层关闭：菜单 → 信息 → 全屏 → 缩放/返回照片墙；快看模式 Esc 关窗",
+        11.5, L"fg:secondary");
+    shortcutText.TextWrapping(TextWrapping::Wrap);
+    shortcutText.LineHeight(20);
+    shortcuts.Children().Append(shortcutText);
+    StackPanel resetRow = MakeStackInline(true, 7);
+    resetRow.Margin(Thickness{ 0, 6, 0, 2 });
+    auto resetFluid = MakeSecondaryDialogButton(L"\uE777", L"恢复默认外观与动效", L"恢复默认外观与动效");
+    resetFluid.Click([this, rebuild](auto&&, auto&&) {
+        gridStyleSetting_ = L"immersive";
+        motionPreset_ = L"balanced";
+        reduceMotionSetting_ = false;
+        followSystemMotion_ = true;
+        glassEnabledSetting_ = true;
+        ambientEnabledSetting_ = true;
+        canvasBackdropSetting_ = L"auto";
+        viewerHeaderMode_ = L"auto";
+        showFilenamesSetting_ = false;
+        defaultOpenMode_ = L"grid";
+        wheelModeSetting_ = L"anchor";
+        autoHideSeconds_ = 4;
+        filmstripModeSetting_ = L"always";
+        filmstripSizeSetting_ = L"medium";
+        restoreProgressSetting_ = true;
+        defaultZoomSetting_ = L"fit";
+        const std::pair<const char*, std::wstring> sv[] = {
+            { "fluid.gridStyle", gridStyleSetting_ }, { "fluid.motionPreset", motionPreset_ },
+            { "fluid.canvasBackdrop", canvasBackdropSetting_ }, { "fluid.viewerHeaderMode", viewerHeaderMode_ },
+            { "fluid.defaultOpenMode", defaultOpenMode_ }, { "fluid.wheelMode", wheelModeSetting_ },
+            { "fluid.filmstripMode", filmstripModeSetting_ }, { "fluid.filmstripSize", filmstripSizeSetting_ },
+            { "fluid.defaultZoom", defaultZoomSetting_ },
+        };
+        for (const auto& kv : sv) SaveFluidString(kv.first, kv.second);
+        SaveFluidBool("fluid.reduceMotion", false);
+        SaveFluidBool("fluid.followSystemMotion", true);
+        SaveFluidBool("fluid.glassEnabled", true);
+        SaveFluidBool("fluid.ambientEnabled", true);
+        SaveFluidBool("fluid.showFilenames", false);
+        SaveFluidBool("fluid.restoreProgress", true);
+        SaveFluidString("fluid.autoHideSeconds", L"4");
+        SetGridViewStyle(0, false);
+        ApplyMotionPreferences();
+        ApplyBackdropPreferences();
+        ShowToast(L"已恢复默认外观与动效");
+        rebuild();
+    });
+    resetRow.Children().Append(resetFluid);
+    shortcuts.Children().Append(resetRow);
 
-    auto about = makeText(L"拾景 0.1.0 · 本地原生图片查看器。图片不会上传，原图保持只读。", 12, L"fg:muted");
-    about.TextWrapping(TextWrapping::Wrap);
-    dialogBody_.Children().Append(about);
+    if (narrow) {
+        StackPanel single = MakeStackInline(false, 12);
+        single.Children().Append(appearance);
+        single.Children().Append(browsing);
+        single.Children().Append(motion);
+        single.Children().Append(storage);
+        single.Children().Append(shortcuts);
+        dialogBody_.Children().Append(single);
+    } else {
+        Grid columns;
+        AddCol(columns, Star());
+        AddCol(columns, GridLength(14.0, GridUnitType::Pixel));
+        AddCol(columns, Star());
+        Grid::SetColumn(leftCol, 0);
+        Grid::SetColumn(rightCol, 2);
+        columns.Children().Append(leftCol);
+        columns.Children().Append(rightCol);
+        dialogBody_.Children().Append(columns);
+    }
 
     Grid footer;
     AddCol(footer, GridLength(1.0, GridUnitType::Star));
     AddCol(footer, GridLength(0.0, GridUnitType::Auto));
+    auto about = makeText(L"拾景 0.1.0 · 本地原生图片查看器", 11.5, L"fg:muted");
+    footer.Children().Append(about);
     auto done = MakePrimaryButton(L"\uE73E", L"完成", L"完成");
+    done.MinWidth(92);
     done.Click([this](auto&&, auto&&) { CloseDialog(); });
     Grid::SetColumn(done, 1);
     footer.Children().Append(done);
@@ -1250,8 +1483,9 @@ void MainWindow::OpenSettings() {
     dialogOpen_ = true;
     dialogFocusTries_ = 0;
     dialogKind_ = DialogKind::Settings;
-    dialogCard_.Width(540);
-    dialogCard_.MaxHeight(640);
+    dialogCard_.Width(std::min(880.0, std::max(320.0, rootWidthDip_ - 24.0)));
+    dialogCard_.MaxHeight(std::max(360.0, rootHeightDip_ - 36.0));
+    dialogCard_.Padding(Thickness{ 24, 20, 24, 18 });
     BuildSettingsDialog();
     dialogLayer_.Visibility(Visibility::Visible);
     FocusFirstInDialog();
@@ -1263,7 +1497,7 @@ void MainWindow::OpenRenameFavorite(const FolderRecord& record) {
     dialogOpen_ = true;
     dialogFocusTries_ = 0;
     dialogKind_ = DialogKind::Rename;
-    dialogCard_.Width(440);
+    dialogCard_.Width(std::min(440.0, std::max(300.0, rootWidthDip_ - 24.0)));
     dialogCard_.MaxHeight(360);
     dialogLayer_.Visibility(Visibility::Visible);
     dialogBody_.Children().Clear();

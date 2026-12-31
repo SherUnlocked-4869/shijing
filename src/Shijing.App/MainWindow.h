@@ -3,10 +3,12 @@
 #include "AppTypes.h"
 #include "Files/FolderService.h"
 #include "Imaging/DecodeService.h"
+#include "Imaging/PhotoMetadata.h"
 #include "LibraryStore.h"
 #include "Rendering/CanvasRenderer.h"
 #include "Ui/Theme.h"
 #include "Ui/Ui.h"
+#include "Ui/FluidDesign.h"
 #include "Widgets/ImageGrid.h"
 #include "Widgets/ThumbnailStrip.h"
 #include "shijing/cache/BudgetTracker.h"
@@ -30,6 +32,7 @@
 namespace mx = winrt::Microsoft::UI::Xaml;
 namespace mxc = winrt::Microsoft::UI::Xaml::Controls;
 namespace mxm = winrt::Microsoft::UI::Xaml::Media;
+namespace mxa = winrt::Microsoft::UI::Xaml::Media::Animation;
 namespace mxd = winrt::Microsoft::UI::Dispatching;
 
 class MainWindow : public mx::WindowT<MainWindow> {
@@ -61,6 +64,76 @@ private:
     void BuildInfoPanel();
     mxc::Button MakePrimaryButton(const wchar_t* glyph, const std::wstring& text, const std::wstring& automationName);
     mxc::Border MakeCard();
+    // ---------- 流光 Fluid Gallery ----------
+    void BuildFluidTopBar();
+    void BuildFluidCanvasHost();
+    void BuildFluidChrome();
+    void BuildZoomIsland();
+    void BuildZoomMenu();
+    void BuildQuickBarFluid();
+    void BuildDropOverlay();
+    void BuildTransitionLayer();
+    void BuildFluidEmptyState();
+    void BuildFluidInfoPanel();
+    void BuildFluidOverlays();
+    void RefreshFluidChrome();
+    void UpdateModeChrome();
+    void UpdateChromeState(bool visible, bool animate);
+    void UpdateSideNav(bool show, bool animate);
+    void WakeChrome(bool force = false);
+    void ScheduleChromeHide();
+    void OnChromeIdle();
+    void NoteChromeFocus();
+    void UpdateChromeHoverState();
+    bool ChromeInteractionHold() const;
+    void ApplyMotionPreferences();
+    void ApplyBackdropPreferences();
+    void ScheduleAmbientTransition();
+    void OnAmbientTick();
+    void LoadFluidSettings();
+    void SaveFluidString(const char* key, const std::wstring& value);
+    void SaveFluidBool(const char* key, bool value);
+    std::wstring LoadFluidString(const char* key, const std::wstring& fallback) const;
+    bool LoadFluidBool(const char* key, bool fallback) const;
+    void SetGridViewStyle(int style, bool persist);
+    void ShowGridStyleMenu();
+    void ToggleFilmstrip();
+    void UpdateFilmstripChrome();
+    void EnterGalleryFromQuickLook();
+    void OnTopLeftButton();
+    void OnSidebarToggleClicked();
+    void AnimateShowPanel(const mx::UIElement& element, bool show, bool slideFromRight, bool slideVertically, int ms, mxa::Storyboard& storyboard, double hiddenOffset = 0.0);
+    // ---------- 原位展开 / 收拢转场 ----------
+    void StartOpenFromGrid(int index);
+    void StartCloseToGrid();
+    void CompleteTransition(bool opened);
+    void AbortTransition();
+    void MaybeCompleteOpenTransition();
+    void CancelTransitionStoryboard();
+    void StartFlipIn(int direction);
+    void StartEdgeBounce(int direction);
+    void CancelFlipAnimations();
+    // ---------- 智能控制岛 / 倍率 HUD ----------
+    void AnimateZoomSlider(bool reveal);
+    void OpenZoomMenu();
+    void CloseZoomMenu();
+    void ApplyZoomPreset(double scale, bool fit);
+    void ApplyCustomZoom();
+    void OnZoomSliderChanged(double value);
+    void UpdateZoomControls(double scale);
+    void ShowZoomHud();
+    void HideZoomHud();
+    void AnimateZoomTo(double targetScale, double px, double py, bool fitAtEnd);
+    void StopZoomAnimation();
+    void OnZoomAnimTick();
+    // ---------- 元数据与欢迎页封面 ----------
+    void SchedulePhotoMetadata();
+    void RequestPhotoMetadataNow();
+    void RefreshInspectorFields();
+    void UpdateViewerCenterInfo();
+    void RefreshEmptyRecentCovers();
+    void HandleViewerPointerMove(double x, double y);
+    void ShowDropOverlay(bool show, const std::wstring& title, const std::wstring& desc);
     void OnLoaded();
     void OnClosed();
     void OnRootSizeChanged(const winrt::Windows::Foundation::IInspectable&, mx::SizeChangedEventArgs const& args);
@@ -208,7 +281,7 @@ private:
     bool SystemHighContrastOn() const;
     void ToggleFavoriteCurrent();
     void OpenInExplorer();
-    void ShowMoreMenu(const mx::FrameworkElement& anchor);
+    void ShowMoreMenu(const mx::FrameworkElement& anchor, std::optional<winrt::Windows::Foundation::Point> at = std::nullopt);
     void OpenSettings();
     void OpenRenameFavorite(const shijing::storage::FolderRecord& record);
     void CloseDialog();
@@ -235,7 +308,7 @@ private:
     void SetErrorSecondary(const wchar_t* glyph, const std::wstring& text, bool visible);
     const shijing::FileEntry* SelectedEntry() const;
     const shijing::FileEntry* DisplayedEntry() const;
-    bool QuickLook() const { return options_.windowMode == shijing::WindowMode::QuickLook; }
+    bool QuickLook() const { return options_.windowMode == shijing::WindowMode::QuickLook && !quickAsBrowser_; }
 
     // ---------- 快速查看浮动工具栏 ----------
     void ShowQuickBar(bool animate);
@@ -313,7 +386,7 @@ private:
     mxc::Grid bodyRoot_{ nullptr };
     mxc::Grid mainRoot_{ nullptr };
     mxc::Border stripHost_{ nullptr };
-    mxc::Border bottomBar_{ nullptr };
+    mxc::Grid bottomBar_{ nullptr };
     mxc::Grid canvasHost_{ nullptr };
     mxc::SwapChainPanel swapPanel_{ nullptr };
     mxc::Image fallbackImage_{ nullptr };
@@ -478,6 +551,10 @@ private:
     winrt::Windows::Foundation::Point touchStart_{ 0, 0 };
     winrt::Windows::Foundation::Point touchLast_{ 0, 0 };
     bool syncingScroll_ = false;
+    bool pressActive_ = false;
+    bool pressMoved_ = false;
+    bool pressIsMouse_ = false;
+    winrt::Windows::Foundation::Point pressStartDip_{ 0, 0 };
 
     // CPU 帧缓存（64 MiB；FrameCache 内部按 pixels.size() 做 LRU，命中键保存当前帧供空闲裁剪保留）
     shijing::cache::FrameCache frameCache_{ shijing::cache::kCpuFrameCacheCapBytes };
@@ -485,6 +562,9 @@ private:
 
     // 缩略图缓存与去重
     std::unordered_map<std::wstring, mxm::ImageSource> thumbSources_;
+    std::unordered_map<std::wstring, double> thumbAspects_;
+    std::unordered_map<std::wstring, mxm::ImageSource> folderCovers_;
+    std::unordered_set<std::wstring> folderCoverPending_;
     std::unordered_map<std::wstring, ThumbPending> thumbPending_;
     std::list<std::wstring> thumbLru_;
     static constexpr std::size_t kThumbCacheMax = 260;
@@ -575,6 +655,172 @@ private:
     double processToLoadedMs_ = -1.0;
     double processToFirstFrameMs_ = -1.0;
     std::optional<std::wstring> startupRestoreDir_;
+
+    // ================= 流光 Fluid Gallery：新界面、材质、动效与设置 =================
+    mxc::Border topLeftPill_{ nullptr };
+    mxc::StackPanel galleryActions_{ nullptr };
+    mxc::Button galleryStyleBtn_{ nullptr };
+    mxc::Border viewerCenterPill_{ nullptr };
+    mxc::TextBlock viewerCenterTitle_{ nullptr };
+    mxc::TextBlock viewerCenterSub_{ nullptr };
+    mxc::Border viewerRightPill_{ nullptr };
+    mxc::Button viewerMoreBtn_{ nullptr };
+    mxc::Button errorPrevBtn_{ nullptr };
+
+    mxc::Grid chromeLayer_{ nullptr };
+    mxc::Border indexPill_{ nullptr };
+    mxc::Border controlIsland_{ nullptr };
+    mxc::Border zoomSliderHost_{ nullptr };
+    mxc::Slider zoomSlider_{ nullptr };
+    mxc::TextBlock zoomSliderLabel_{ nullptr };
+    mxc::Border zoomMenu_{ nullptr };
+    mxc::Border zoomMenuCustomRow_{ nullptr };
+    mxc::TextBox zoomCustomBox_{ nullptr };
+    mxc::Border zoomHudPill_{ nullptr };
+    mxc::TextBlock zoomHudText_{ nullptr };
+    mxc::Border dropOverlay_{ nullptr };
+    mxc::Border dropCard_{ nullptr };
+    mxc::TextBlock dropTitle_{ nullptr };
+    mxc::TextBlock dropDesc_{ nullptr };
+
+    mxc::Canvas transitionCanvas_{ nullptr };
+    mxc::Border transitionPhoto_{ nullptr };
+    mxc::Image transitionImage_{ nullptr };
+    mxm::CompositeTransform transitionTransform_{ nullptr };
+    mxm::ScaleTransform stripScale_{ nullptr };
+    mxa::Storyboard transitionStoryboard_{ nullptr };
+    mxa::Storyboard gridFadeStoryboard_{ nullptr };
+    mxa::Storyboard chromeStoryboard_{ nullptr };
+    mxa::Storyboard sideNavStoryboard_{ nullptr };
+    mxa::Storyboard panelStoryboard_{ nullptr };
+    mxa::Storyboard infoStoryboard_{ nullptr };
+    mxa::Storyboard bottomStoryboard_{ nullptr };
+    mxa::Storyboard zoomSliderStoryboard_{ nullptr };
+    mxa::Storyboard zoomMenuStoryboard_{ nullptr };
+    mxa::Storyboard zoomHudStoryboard_{ nullptr };
+    mxa::Storyboard flipStoryboard_{ nullptr };
+    mxa::Storyboard edgeStoryboard_{ nullptr };
+    mxm::CompositeTransform swapTransform_{ nullptr };
+    mxm::TranslateTransform bottomShift_{ nullptr };
+    mxm::CompositeTransform chromeBottomShift_{ nullptr };
+    mxm::CompositeTransform zoomMenuTransform_{ nullptr };
+    mxm::CompositeTransform infoTransform_{ nullptr };
+
+    mxd::DispatcherQueueTimer chromeTimer_{ nullptr };
+    mxd::DispatcherQueueTimer zoomHudTimer_{ nullptr };
+    mxd::DispatcherQueueTimer zoomAnimTimer_{ nullptr };
+    mxd::DispatcherQueueTimer zoomMenuAnimTimer_{ nullptr };
+    mxd::DispatcherQueueTimer metadataTimer_{ nullptr };
+    mxd::DispatcherQueueTimer transitionGuardTimer_{ nullptr };
+    mxd::DispatcherQueueTimer ambientTimer_{ nullptr };
+    mxd::DispatcherQueueTimer emptyHoverTimer_{ nullptr };
+    mxd::DispatcherQueueTimer loadingDelayTimer_{ nullptr };
+    mxd::DispatcherQueueTimer postPresentTimer_{ nullptr };
+
+    // 视图与动效状态
+    std::wstring gridStyleSetting_ = L"immersive";     // immersive / aspect / file
+    std::wstring motionPreset_ = L"balanced";          // fluid / balanced / speed
+    bool reduceMotionSetting_ = false;
+    bool followSystemMotion_ = true;
+    bool glassEnabledSetting_ = true;
+    bool ambientEnabledSetting_ = true;
+    std::wstring canvasBackdropSetting_ = L"auto";     // auto / cinema / lightbox / ambient
+    std::wstring viewerHeaderMode_ = L"auto";          // auto / file
+    bool showFilenamesSetting_ = false;
+    std::wstring defaultOpenMode_ = L"grid";           // grid / single
+    std::wstring wheelModeSetting_ = L"anchor";        // anchor / fine
+    int autoHideSeconds_ = 4;
+    std::wstring filmstripModeSetting_ = L"always";    // always / auto / off
+    std::wstring filmstripSizeSetting_ = L"medium";    // small / medium / large
+    bool restoreProgressSetting_ = true;
+    std::wstring defaultZoomSetting_ = L"fit";         // fit / actual
+    shijing::ui::fluid::MotionProfile motionProfile_{};
+    bool highContrastPalette_ = false;
+    bool themeAppliedOnce_ = false;
+    bool appliedThemeDark_ = false;
+    bool appliedHighContrast_ = false;
+    bool appliedGlass_ = false;
+    bool chromeVisible_ = true;
+    bool chromeHover_ = false;
+    bool sideNavVisible_ = false;
+    bool chromeFocusHold_ = false;
+    bool lastInputWasKeyboard_ = false;
+    bool filmstripOn_ = true;
+    bool filmstripQuickForced_ = false;
+    bool zoomSliderRevealed_ = false;
+    bool zoomMenuOpen_ = false;
+    bool gridFadingForOpen_ = false;
+    bool suppressTransition_ = false;
+    bool pendingCloseTransition_ = false;
+    bool viewerModeActive_ = false;
+    bool filmstripTempShown_ = false;
+    bool viewerBottomHover_ = false;
+    bool loadingChipForced_ = false;
+    double loadingBeganAtMs_ = 0.0;
+    bool openedFromGallery_ = false;
+    double lastMetadataAtMs_ = -1000.0;
+    bool sidebarWasOpenBeforeViewer_ = false;
+    bool sidebarAutoCollapsedForViewer_ = false;
+    double lastViewerPointerX_ = -10000.0;
+    double lastViewerPointerY_ = -10000.0;
+    bool clockChromeWake_ = false;
+    bool quickAsBrowser_ = false;
+    int previewedIndex_ = -1;
+    std::uint64_t lastFilmstripScrubMs_ = 0.0;
+    double lastChromeWakeMs_ = 0.0;
+    double lastEdgeBounceMs_ = -1000.0;
+    std::wstring lastGridStyleMenu_ = L"";
+
+    // 转场状态
+    bool transitionActive_ = false;
+    bool transitionOpening_ = false;
+    bool transitionStoryboardDone_ = false;
+    bool transitionFrameReady_ = false;
+    int transitionIndex_ = -1;
+    std::uint64_t transitionSerial_ = 0;
+    winrt::Windows::Foundation::Rect transitionFromRect_{};
+    winrt::Windows::Foundation::Rect transitionToRect_{};
+
+    // 翻图 / 缩打动效
+    int pendingFlipDirection_ = 0;
+    double lastFlipStartMs_ = -1000.0;
+    bool zoomAnimating_ = false;
+    double zoomAnimFromMs_ = 0.0;
+    double zoomAnimFromScale_ = 1.0;
+    double zoomAnimToScale_ = 1.0;
+    double zoomAnimPx_ = 0.0;
+    double zoomAnimPy_ = 0.0;
+    bool zoomAnimFitAtEnd_ = false;
+    double zoomHudBaseScale_ = 0.0;
+    int zoomHudSerial_ = 0;
+
+    // 环境光过渡
+    shijing::ui::RenderColor ambientTopCur_{0,0,0,0};
+    shijing::ui::RenderColor ambientBottomCur_{0,0,0,0};
+    shijing::ui::RenderColor ambientGlowCur_{0,0,0,0};
+    shijing::ui::RenderColor ambientTopFrom_{0,0,0,0};
+    shijing::ui::RenderColor ambientBottomFrom_{0,0,0,0};
+    shijing::ui::RenderColor ambientGlowFrom_{0,0,0,0};
+    double ambientAnimFromMs_ = 0.0;
+    bool ambientAnimating_ = false;
+    std::uint64_t ambientFrameStamp_ = 0;
+    std::uint64_t ambientSerial_ = 0;
+
+    // 元数据
+    shijing::imaging::PhotoMetadataInfo photoMeta_{};
+    std::wstring photoMetaPath_;
+    std::uint64_t photoMetaSerial_ = 0;
+    std::uint64_t photoMetaSelectionSerial_ = 0;
+    bool photoMetaPending_ = false;
+    std::unordered_map<std::wstring, mxc::Button> infoExtraRows_;
+    std::unordered_map<std::wstring, mxc::TextBlock> infoExtraValues_;
+    mxc::StackPanel infoShootingSection_{ nullptr };
+    mxc::StackPanel infoProSection_{ nullptr };
+    mxc::TextBlock infoHeroTitle_{ nullptr };
+    mxc::TextBlock infoHeroSub_{ nullptr };
+    mxc::Grid emptyPhotoStack_{ nullptr };
+    mxc::StackPanel emptyRecentPanel_{ nullptr };
+    mxc::Border emptyRecentStrip_{ nullptr };
 
     // 自动化测试通道
     bool automationEnabled_ = false;

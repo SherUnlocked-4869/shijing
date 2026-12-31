@@ -217,6 +217,9 @@ Run-UiScenario 'T05 适应、100%、指针锚定缩放与边界夹紧' {
         Check ([Math]::Abs([double]$z2.scale - 2.0) -lt 0.0001) 'T05 数字缩放/按钮可到 200%'
         $det = Wait-AutomationState -Condition { param($s) ($s.quality -eq '2' -or ($s.frameW -eq $s.sourceW -and $s.frameH -eq $s.sourceH)) -and [Math]::Abs([double]$s.scale - 2.0) -lt 0.0001 } -TimeoutMs 4000 -Label 'T05 清晰细节到达'
         Check ($det.frameW -eq $det.sourceW -and $det.frameH -eq $det.sourceH) 'T05 超过适屏所需清晰度后持有原始像素（细节帧或适屏帧已是源尺寸）' "quality=$($det.quality) frame=$($det.frameW)x$($det.frameH) source=$($det.sourceW)x$($det.sourceH)"
+        # 先放大到 300% 使照片横向/纵向都超出视口；这样滚轮指针锚点检验不会被“小图居中/边界夹紧”干扰。
+        $null = Send-AutoCommand -Command 'zoom 300'
+        $null = Wait-AutomationState -Condition { param($s) [Math]::Abs([double]$s.scale - 3.0) -lt 0.01 -and $s.fitMode -eq '0' } -TimeoutMs 4000 -Label 'T05 300%'
         $beforeWheel = Get-AutomationState
         $null = Send-AutoCommand -Command 'wheel 120 300 200'
         Start-Sleep -Milliseconds 250; $afterWheel = Get-AutomationState
@@ -668,10 +671,10 @@ Run-UiScenario 'T12 高对比度调色板、Tab 顺序与对话框内焦点约�
         $null = Wait-AutomationState -Condition { param($s) $s.entriesComplete -eq '1' -and $s.entries -eq '4' -and $s.storeReady -eq '1' -and $s.hasFrame -eq '1' -and $s.grid -eq '1' } -TimeoutMs 8000 -Label 'T12 ready'
         $null = Send-AutoCommand -Command 'key 71'; $null = Wait-AutomationState -Condition { param($s) $s.grid -eq '0' } -TimeoutMs 3000 -Label 'T12 single'
         $b = Wait-AutomationState -Condition { param($s) $s.effectiveTheme -eq 'light' } -TimeoutMs 4000 -Label 'T12 baseline theme'
-        Check ($b.highContrast -eq '0' -and $b.effectiveTheme -eq 'light' -and $b.palettePage -eq 'FFF4F6FA') 'T12 默认浅色主题与浅色调色板' "theme=$($b.effectiveTheme) page=$($b.palettePage)"
+        Check ($b.highContrast -eq '0' -and $b.effectiveTheme -eq 'light' -and $b.palettePage -eq 'FFF5F5F7') 'T12 默认浅色主题与浅色调色板' "theme=$($b.effectiveTheme) page=$($b.palettePage)"
         $null = Send-AutoCommand -Command 'set_theme dark'
         $d = Wait-AutomationState -Condition { param($s) $s.effectiveTheme -eq 'dark' } -TimeoutMs 4000 -Label 'T12 dark'
-        Check ($d.theme -eq 'dark' -and $d.palettePage -eq 'FF202228' -and $d.palettePrimary -eq 'FFF0F3F8') 'T12 深色主题生效（调色板变化）'
+        Check ($d.theme -eq 'dark' -and $d.palettePage -eq 'FF161618' -and $d.palettePrimary -eq 'FFF5F5F7') 'T12 深色主题生效（调色板变化）'
         $null = Send-AutoCommand -Command 'set_high_contrast 1'
         $hc = Wait-AutomationState -Condition { param($s) $s.highContrast -eq '1' -and $s.effectiveTheme -eq 'highcontrast' } -TimeoutMs 4000 -Label 'T12 high contrast'
         Check ($hc.highContrast -eq '1' -and $hc.effectiveTheme -eq 'highcontrast') 'T12 开启高对比度后优先于自定义深色主题'
@@ -685,8 +688,8 @@ Run-UiScenario 'T12 高对比度调色板、Tab 顺序与对话框内焦点约�
         $cl = Wait-AutomationState -Condition { param($s) $s.dialogOpen -eq '0' -and $s.focusedAutomationName -eq '切换侧栏' } -TimeoutMs 4000 -Label 'T12 close dialog focus main'
         Check ($cl.dialogOpen -eq '0' -and $cl.focusedAutomationName -eq '切换侧栏') 'T12 关闭对话框后焦点回主区域（侧栏切换按钮）'
         $null = Send-AutoCommand -Command 'key 9'
-        $t1 = Wait-AutomationState -Condition { param($s) $s.focusedAutomationName -eq '单图视图' } -TimeoutMs 4000 -Label 'T12 tab main'
-        Check ($t1.focusedAutomationName -eq '单图视图') 'T12 Tab 从主控件移动到下一个可交互控件'
+        $t1 = Wait-AutomationState -Condition { param($s) $s.focusedAutomationName -eq '图片信息' } -TimeoutMs 4000 -Label 'T12 tab main'
+        Check ($t1.focusedAutomationName -eq '图片信息') 'T12 Tab 从主控件移动到下一个可交互控件（单图右上操作组）'
         $null = Send-AutoCommand -Command 'key 9 shift'
         $t2 = Wait-AutomationState -Condition { param($s) $s.focusedAutomationName -eq '切换侧栏' } -TimeoutMs 4000 -Label 'T12 shift tab main'
         Check ($t2.focusedAutomationName -eq '切换侧栏') 'T12 Shift+Tab 回到上一个控件'
@@ -723,7 +726,7 @@ Run-UiScenario 'T12 高对比度调色板、Tab 顺序与对话框内焦点约�
         $sd = Wait-AutomationState -Condition { param($s) $s.dialogOpen -eq '1' -and $s.focusedAutomationName -eq '关闭设置' } -TimeoutMs 4000 -Label 'T12 settings dialog'
         $firstFocus = $sd.focusedAutomationName
         $leaked2 = $false; $loop = $false
-        for ($i = 0; $i -lt 14; $i++) {
+        for ($i = 0; $i -lt 64; $i++) {
             $null = Send-AutoCommand -Command 'key 9'; Start-Sleep -Milliseconds 150
             $st2 = Get-AutomationState
             if ($mainNames -contains $st2.focusedAutomationName) { $leaked2 = $true }
@@ -736,7 +739,7 @@ Run-UiScenario 'T12 高对比度调色板、Tab 顺序与对话框内焦点约�
         Check ($cl2.focusedAutomationName -eq '切换侧栏') 'T12 设置对话框 Esc 关闭后焦点回主区域'
         $null = Send-AutoCommand -Command 'set_high_contrast 0'
         $off = Wait-AutomationState -Condition { param($s) $s.highContrast -eq '0' -and $s.effectiveTheme -eq 'dark' } -TimeoutMs 4000 -Label 'T12 hc off'
-        Check ($off.effectiveTheme -eq 'dark' -and $off.palettePage -eq 'FF202228' -and $off.palettePrimary -eq 'FFF0F3F8') 'T12 关闭高对比度恢复原深色主题与调色板'
+        Check ($off.effectiveTheme -eq 'dark' -and $off.palettePage -eq 'FF161618' -and $off.palettePrimary -eq 'FFF5F5F7') 'T12 关闭高对比度恢复原深色主题与调色板'
         $null = Send-AutoCommand -Command 'set_theme system'
         $null = Wait-AutomationState -Condition { param($s) $s.effectiveTheme -eq 'light' } -TimeoutMs 4000 -Label 'T12 theme system'
     } finally { Close-ShijingApp $proc }
@@ -795,7 +798,7 @@ Run-UiScenario 'T14A 磁盘缩略图缓存持久化/开关/清空与重启' {
         $null = Send-AutoCommand -Command 'settings_open'
         $null = Wait-AutomationState -Condition { param($s) $s.dialogOpen -eq '1' } -TimeoutMs 4000 -Label 'T14A settings open'
         $foundDiskToggle = $false; $foundDiskClear = $false
-        for ($i = 0; $i -lt 18; $i++) {
+        for ($i = 0; $i -lt 64; $i++) {
             $st = Get-AutomationState
             if ($st.focusedAutomationName -eq '磁盘缩略图缓存') { $foundDiskToggle = $true }
             if ($st.focusedAutomationName -eq '清空磁盘缩略图缓存') { $foundDiskClear = $true }
