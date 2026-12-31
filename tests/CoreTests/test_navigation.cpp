@@ -592,19 +592,39 @@ void testExtensionTools(testing::Context& ctx) {
     CHECK(ctx, shijing::fileExtensionLower(L"照片 1.JPEG") == L"jpeg");
     CHECK(ctx, shijing::fileExtensionLower(L"") == L"");
 
-    // M1 仅支持 jpg/jpeg/png；接受带点与不带点、大小写两种写法。
+    // M4 多格式：jpg/jpeg/jpe/jfif、png、bmp/dib、gif、tif/tiff、ico、webp、avif、heif/heic/hif。
+    // 接受带点与不带点、大小写两种写法。
     CHECK(ctx, shijing::isSupportedImageExtension(L"jpg"));
     CHECK(ctx, shijing::isSupportedImageExtension(L"JPG"));
     CHECK(ctx, shijing::isSupportedImageExtension(L".jpeg"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"jpe"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".JFIF"));
     CHECK(ctx, shijing::isSupportedImageExtension(L"png"));
     CHECK(ctx, shijing::isSupportedImageExtension(L".PNG"));
-    CHECK(ctx, !shijing::isSupportedImageExtension(L"bmp"));
-    CHECK(ctx, !shijing::isSupportedImageExtension(L"gif"));
-    CHECK(ctx, !shijing::isSupportedImageExtension(L"webp"));
-    CHECK(ctx, !shijing::isSupportedImageExtension(L"tiff"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"bmp"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".BMP"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"dib"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"gif"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".GIF"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"tif"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"tiff"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".TIFF"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"ico"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".ICO"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"webp"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".WEBP"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"avif"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".AVIF"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"heif"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"heic"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L"hif"));
+    CHECK(ctx, shijing::isSupportedImageExtension(L".HEIC"));
     CHECK(ctx, !shijing::isSupportedImageExtension(L""));
     CHECK(ctx, !shijing::isSupportedImageExtension(L"jpgx"));
     CHECK(ctx, !shijing::isSupportedImageExtension(L"jp"));
+    CHECK(ctx, !shijing::isSupportedImageExtension(L"svg"));
+    CHECK(ctx, !shijing::isSupportedImageExtension(L"heix"));
+    CHECK(ctx, !shijing::isSupportedImageExtension(L"bmp2"));
 
     CHECK(ctx, shijing::formatFromExtension(L"jpg") == ImageFormat::Jpeg);
     CHECK(ctx, shijing::formatFromExtension(L".JPEG") == ImageFormat::Jpeg);
@@ -612,6 +632,8 @@ void testExtensionTools(testing::Context& ctx) {
     CHECK(ctx, shijing::formatFromExtension(L"png") == ImageFormat::Png);
     CHECK(ctx, shijing::formatFromExtension(L".PNG") == ImageFormat::Png);
     CHECK(ctx, shijing::formatFromExtension(L"bmp") == ImageFormat::Bmp);
+    CHECK(ctx, shijing::formatFromExtension(L"dib") == ImageFormat::Bmp);
+    CHECK(ctx, shijing::formatFromExtension(L".DIB") == ImageFormat::Bmp);
     CHECK(ctx, shijing::formatFromExtension(L"gif") == ImageFormat::Gif);
     CHECK(ctx, shijing::formatFromExtension(L"tif") == ImageFormat::Tiff);
     CHECK(ctx, shijing::formatFromExtension(L"tiff") == ImageFormat::Tiff);
@@ -620,6 +642,8 @@ void testExtensionTools(testing::Context& ctx) {
     CHECK(ctx, shijing::formatFromExtension(L"avif") == ImageFormat::Avif);
     CHECK(ctx, shijing::formatFromExtension(L"heic") == ImageFormat::Heif);
     CHECK(ctx, shijing::formatFromExtension(L"heif") == ImageFormat::Heif);
+    CHECK(ctx, shijing::formatFromExtension(L"hif") == ImageFormat::Heif);
+    CHECK(ctx, shijing::formatFromExtension(L"jfif") == ImageFormat::Jpeg);
     CHECK(ctx, shijing::formatFromExtension(L"xyz") == ImageFormat::Unknown);
     CHECK(ctx, shijing::formatFromExtension(L"") == ImageFormat::Unknown);
 
@@ -629,9 +653,14 @@ void testExtensionTools(testing::Context& ctx) {
     CHECK(ctx, shijing::isSupportedImageName(L"照片 1.JPG"));
     CHECK(ctx, shijing::isSupportedImageName(L"dir.jpg/photo.png"));
     CHECK(ctx, shijing::isSupportedImageName(L"a.b.c.JPG"));
-    CHECK(ctx, !shijing::isSupportedImageName(L"IMG_1.bmp"));
-    CHECK(ctx, !shijing::isSupportedImageName(L"IMG_1.gif"));
-    CHECK(ctx, !shijing::isSupportedImageName(L"IMG_1.webp"));
+    CHECK(ctx, shijing::isSupportedImageName(L"IMG_1.bmp"));
+    CHECK(ctx, shijing::isSupportedImageName(L"IMG_1.gif"));
+    CHECK(ctx, shijing::isSupportedImageName(L"IMG_1.webp"));
+    CHECK(ctx, shijing::isSupportedImageName(L"photo.TIFF"));
+    CHECK(ctx, shijing::isSupportedImageName(L"anim.APNG.png"));
+    CHECK(ctx, shijing::isSupportedImageName(L"icon.ico"));
+    CHECK(ctx, shijing::isSupportedImageName(L"photo.avif"));
+    CHECK(ctx, shijing::isSupportedImageName(L"photo.heic"));
     CHECK(ctx, !shijing::isSupportedImageName(L"photo"));
     CHECK(ctx, !shijing::isSupportedImageName(L"photo.jpg.txt"));
     CHECK(ctx, !shijing::isSupportedImageName(L"dir.jpg\\photo"));

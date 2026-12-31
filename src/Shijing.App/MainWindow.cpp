@@ -5,6 +5,7 @@
 #include <winrt/Windows.Graphics.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwchar>
 #include <thread>
@@ -62,8 +63,16 @@ MainWindow::MainWindow(AppOptions options) : options_(std::move(options)) {
         auto area = winrt::Microsoft::UI::Windowing::DisplayArea::GetFromWindowId(
             appWindow.Id(), winrt::Microsoft::UI::Windowing::DisplayAreaFallback::Primary);
         auto work = area.WorkArea();
-        const int w = std::min(1180, std::max(560, static_cast<int>(work.Width) - 48));
-        const int h = std::min(760, std::max(480, static_cast<int>(work.Height) - 48));
+        // AppWindow / DisplayArea 使用物理像素；按当前系统 DPI 把设计尺寸（DIP）换算成物理像素，
+        // 避免 150%/200% 缩放下窗口过小或坐标错位。
+        double dpiScale = static_cast<double>(GetDpiForSystem()) / 96.0;
+        if (dpiScale < 1.0) dpiScale = 1.0;
+        const int workWDip = static_cast<int>(std::lround(static_cast<double>(work.Width) / dpiScale));
+        const int workHDip = static_cast<int>(std::lround(static_cast<double>(work.Height) / dpiScale));
+        const int wDip = std::min(1180, std::max(560, workWDip - 48));
+        const int hDip = std::min(760, std::max(480, workHDip - 48));
+        const int w = static_cast<int>(std::lround(static_cast<double>(wDip) * dpiScale));
+        const int h = static_cast<int>(std::lround(static_cast<double>(hDip) * dpiScale));
         const int x = work.X + (static_cast<int>(work.Width) - w) / 2;
         const int y = work.Y + (static_cast<int>(work.Height) - h) / 2;
         appWindow.MoveAndResize(winrt::Windows::Graphics::RectInt32{ x, y, w, h });
@@ -102,8 +111,45 @@ MainWindow::MainWindow(AppOptions options) : options_(std::move(options)) {
     progressTimer_.IsRepeating(false);
     progressTimer_.Tick([this](auto&&, auto&&) { SaveProgressNow(); });
 
+    // 动画逐帧定时器：单次触发；按当前帧时长安排下一帧（呈现后才排下一帧）。
+    animTimer_ = dispatcher_.CreateTimer();
+    animTimer_.Interval(std::chrono::milliseconds(100));
+    animTimer_.IsRepeating(false);
+    animTimer_.Tick([this](auto&&, auto&&) { OnAnimationTimer(); });
+
+    // 空闲 30 秒降内存：每秒检查一次；测试可用 set_idle_ms 调低阈值。
+    idleTimer_ = dispatcher_.CreateTimer();
+    idleTimer_.Interval(std::chrono::milliseconds(1000));
+    idleTimer_.IsRepeating(true);
+    idleTimer_.Tick([this](auto&&, auto&&) { OnIdleTick(); });
+
+    // 轻量监听系统高对比度切换（SPI_GETHIGHCONTRAST）；变化时重算调色板。
+    highContrastTimer_ = dispatcher_.CreateTimer();
+    highContrastTimer_.Interval(std::chrono::milliseconds(1000));
+    highContrastTimer_.IsRepeating(true);
+    highContrastTimer_.Tick([this](auto&&, auto&&) {
+        const bool now = SystemHighContrastOn();
+        if (now != lastSystemHighContrast_) {
+            lastSystemHighContrast_ = now;
+            ApplyThemeToUi();
+            if (dialogOpen_ && dialogKind_ == DialogKind::Settings) BuildSettingsDialog();
+        }
+    });
+
+    // 对话框首次打开后等待布局生成可视子树，再把焦点送进第一个可交互控件（短延迟重试）。
+    dialogFocusTimer_ = dispatcher_.CreateTimer();
+    dialogFocusTimer_.Interval(std::chrono::milliseconds(50));
+    dialogFocusTimer_.IsRepeating(false);
+    dialogFocusTimer_.Tick([this](auto&&, auto&&) { FocusFirstInDialog(); });
+
     root_.Loaded([this](auto&&, auto&&) { OnLoaded(); });
     Closed([this](auto&&, auto&&) { OnClosed(); });
+    Activated([this](auto&&, WindowActivatedEventArgs const& args) {
+        try {
+            // 窗口重新激活时轻量刷新侧栏在线/离线状态（目录可能刚被拔插或改名）。
+            if (args.WindowActivationState() != WindowActivationState::Deactivated) RefreshSidebarData();
+        } catch (...) {}
+    });
 
     decode_.start();
     debugLog(L"MainWindow ctor before ApplyTheme");
@@ -125,9 +171,13 @@ void MainWindow::OnLoaded() {
     debugLog(L"OnLoaded enter");
     if (loaded_ || closed_) return;
     loaded_ = true;
+    processToLoadedMs_ = static_cast<double>(processUptimeMs());
     debugLog(L"OnLoaded: loaded_=true");
     firstOpenAtMs_ = steadyMs();
+    lastSystemHighContrast_ = SystemHighContrastOn();
+    if (highContrastTimer_) highContrastTimer_.Start();
     InitStorage();
+    InitThumbnailDiskCache();
     ApplyThemeToUi();
     EnsureRenderer();
     debugLog(L"OnLoaded: renderer ensured");
@@ -146,6 +196,9 @@ void MainWindow::OnLoaded() {
     } else if (storeWarned_ && !storeReady_ && !options_.noStorage) {
         ShowToast(L"本地记录暂不可用，本次浏览不会保存设置与进度");
     }
+    lastInputActivityMs_ = steadyMs();
+    lastObservedGridOffset_ = grid_.verticalOffset();
+    if (idleTimer_) idleTimer_.Start();
     if (!options_.automationPipe.empty()) SetupAutomation();
 }
 
@@ -162,6 +215,10 @@ void MainWindow::OnClosed() {
     if (watchTimer_) watchTimer_.Stop();
     if (resizeTimer_) resizeTimer_.Stop();
     if (progressTimer_) progressTimer_.Stop();
+    if (highContrastTimer_) highContrastTimer_.Stop();
+    if (dialogFocusTimer_) dialogFocusTimer_.Stop();
+    if (idleTimer_) idleTimer_.Stop();
+    ResetAnimationState();
     if (automationTimer_) automationTimer_.Stop();
     store_.close();
     decode_.stop();
@@ -383,6 +440,7 @@ void MainWindow::OpenTempFiles(const std::vector<std::wstring>& files) {
         if (std::find(unique.begin(), unique.end(), norm) == unique.end()) unique.push_back(norm);
     }
     if (unique.empty()) return;
+    NoteUserActivity();
     SaveProgressNow();
     currentFolderId_ = -1;
     restorePending_ = false;
@@ -395,6 +453,8 @@ void MainWindow::OpenTempFiles(const std::vector<std::wstring>& files) {
     StopWatcher();
     CancelFrameJobs();
     CancelPrefetchJobs();
+    currentFrameCacheKey_.clear();
+    ResetAnimationState();
     ++folderSerial_;
     activeFolderSession_ = folderSerial_;
     tempList_ = true;
@@ -419,10 +479,13 @@ void MainWindow::OpenTempFiles(const std::vector<std::wstring>& files) {
 
 void MainWindow::StartFolderSession(const std::wstring& dirRaw, const std::wstring& targetFileRaw, const std::wstring& targetRel) {
     const std::wstring dir = normalizeDisplayPath(dirRaw);
+    NoteUserActivity();
     SaveProgressNow();
     StopWatcher();
     CancelFrameJobs();
     CancelPrefetchJobs();
+    currentFrameCacheKey_.clear();
+    ResetAnimationState();
     ++folderSerial_;
     activeFolderSession_ = folderSerial_;
     snapshotSeq_ = 0;
@@ -554,9 +617,10 @@ void MainWindow::ScheduleWatcherRefresh() {
 }
 
 void MainWindow::RefreshSnapshot(bool userInitiated) {
-    (void)userInitiated;
     if (closed_ || tempList_ || currentDir_.empty() || activeFolderSession_ == 0) return;
     if (!entriesComplete_) { watcherPending_ = true; return; }
+    ++refreshCount_;
+    if (userInitiated) RefreshSidebarData();
     const std::uint64_t seq = ++snapshotSeq_;
     EnumerateAsync(activeFolderSession_, seq, sort_, currentDir_, false);
 }
@@ -579,6 +643,9 @@ void MainWindow::OnSnapshotArrived(shijing::FolderSnapshot snapshot, bool initia
     debugLog(L"OnSnapshotArrived n=" + std::to_wstring(snapshot.entries.size()) + L" ok=" + std::to_wstring(snapshot.accessible ? 1 : 0));
     if (closed_ || snapshot.session != activeFolderSession_ || snapshot.seq != snapshotSeq_) return;
     const bool wasComplete = entriesComplete_;
+    if (!wasComplete && snapshot.complete && enumCompleteAtMs_ < 0.0 && firstOpenAtMs_ > 0.0) {
+        enumCompleteAtMs_ = std::max(0.0, steadyMs() - firstOpenAtMs_);
+    }
     struct WatcherReplay {
         MainWindow* self;
         ~WatcherReplay() {
@@ -601,6 +668,7 @@ void MainWindow::OnSnapshotArrived(shijing::FolderSnapshot snapshot, bool initia
             }
             CancelFrameJobs();
             CancelPrefetchJobs();
+            ResetAnimationState();
             renderer_.clearFrame();
             fallbackImage_.Source(nullptr); fallbackSource_ = nullptr;
             hasCurrentFrame_ = false; presentedIndex_ = -1; presentedIsError_ = false; loadingTarget_ = false;
@@ -611,6 +679,7 @@ void MainWindow::OnSnapshotArrived(shijing::FolderSnapshot snapshot, bool initia
             return;
         }
         ShowToast(snapshot.error.message.empty() ? L"文件夹暂时不可访问，已保留当前画面" : snapshot.error.message + L"，已保留当前画面");
+        RefreshSidebarData();
         return;
     }
 
@@ -636,6 +705,7 @@ void MainWindow::OnSnapshotArrived(shijing::FolderSnapshot snapshot, bool initia
         const bool hadContent = wasComplete && (!entries_.empty() || hasCurrentFrame_);
         CancelFrameJobs();
         CancelPrefetchJobs();
+        ResetAnimationState();
         renderer_.clearFrame();
         fallbackImage_.Source(nullptr); fallbackSource_ = nullptr;
         entries_ = snapshot.entries;
@@ -802,6 +872,7 @@ void MainWindow::SelectIndex(int index, bool userInitiated) {
     (void)userInitiated;
     if (index < 0 || index >= static_cast<int>(entries_.size())) return;
     if (index == selectedIndex_ && !presentedIsError_ && (hasCurrentFrame_ || loadingTarget_)) return;
+    NoteUserActivity();
     selectedIndex_ = index;
     gridFocus_ = index;
     RefreshListWidgets();
@@ -839,65 +910,55 @@ void MainWindow::CancelFrameJobs() {
 
 void MainWindow::CancelPrefetchJobs() {
     for (auto id : prefetchJobIds_) decode_.cancel(id);
+    // 每个预读任务在 jobId->bytes 中只登记一次；取消/新目录/关闭时在此统一释放。
+    for (const auto& entry : prefetchJobBytes_) prefetchBudget_.release(entry.second);
+    prefetchJobBytes_.clear();
     prefetchJobIds_.clear();
     prefetchInFlight_.clear();
 }
 
-std::wstring MainWindow::MakeCacheKey(const shijing::FileEntry& entry, shijing::DecodeQuality quality,
-                                     std::uint32_t tw, std::uint32_t th) const {
-    std::wstring key = entry.path;
-    key += L"|"; key += entry.revision.identityKey;
-    key += L"|"; key += std::to_wstring(entry.revision.modifiedMs);
-    key += L"|"; key += std::to_wstring(entry.revision.size);
-    key += L"|"; key += std::to_wstring(entry.revision.changeGen);
-    key += L"|"; key += std::to_wstring(static_cast<int>(quality));
-    key += L"|"; key += std::to_wstring(tw);
-    key += L"x"; key += std::to_wstring(th);
+bool MainWindow::ReleasePrefetchReservation(std::uint64_t jobId) {
+    const auto it = prefetchJobBytes_.find(jobId);
+    if (it == prefetchJobBytes_.end()) return false;
+    prefetchBudget_.release(it->second);
+    prefetchJobBytes_.erase(it);
+    prefetchJobIds_.erase(std::remove(prefetchJobIds_.begin(), prefetchJobIds_.end(), jobId), prefetchJobIds_.end());
+    return true;
+}
+
+std::string MainWindow::MakeCacheKey(const shijing::FileEntry& entry, shijing::DecodeQuality quality,
+                                    std::uint32_t tw, std::uint32_t th, std::uint32_t frameIndex) const {
+    // 与磁盘缩略图键共用稳定字段（文件身份/相对路径/大小/修改时间/目标尺寸），再附加质量；
+    // 不含绝对路径，移动目录后仍可命中。
+    std::string key = shijing::cache::makeThumbnailKey(entry, tw, th);
+    key += "|q";
+    key += std::to_string(static_cast<int>(quality));
+    // 动画帧维度：frameIndex=0 时不追加，保持旧调用/旧键兼容；非 0 帧追加 "|fN"。
+    if (frameIndex != 0) {
+        key += "|f";
+        key += std::to_string(frameIndex);
+    }
     return key;
 }
 
-std::shared_ptr<shijing::DecodedFrame> MainWindow::CacheGet(const std::wstring& key) {
-    auto it = frameCache_.find(key);
-    if (it == frameCache_.end()) return nullptr;
-    frameCacheLru_.remove(key);
-    frameCacheLru_.push_front(key);
-    return it->second;
+std::shared_ptr<shijing::DecodedFrame> MainWindow::CacheGet(const std::string& key) {
+    return frameCache_.get(key);
 }
 
-void MainWindow::CachePut(const std::wstring& key, std::shared_ptr<shijing::DecodedFrame> frame) {
-    if (!frame) return;
-    const std::size_t bytes = frame->pixels.size();
-    if (bytes > kFrameCacheCap) return;
-    auto it = frameCache_.find(key);
-    if (it != frameCache_.end()) {
-        frameCacheBytes_ -= it->second->pixels.size();
-        frameCacheLru_.remove(key);
-    }
-    frameCache_[key] = std::move(frame);
-    frameCacheLru_.push_front(key);
-    frameCacheBytes_ += bytes;
-    while (frameCacheBytes_ > kFrameCacheCap && !frameCacheLru_.empty()) {
-        const auto victim = frameCacheLru_.back();
-        if (victim == key) break;
-        frameCacheLru_.pop_back();
-        auto vit = frameCache_.find(victim);
-        if (vit != frameCache_.end()) {
-            frameCacheBytes_ -= vit->second->pixels.size();
-            frameCache_.erase(vit);
-        }
-    }
+void MainWindow::CachePut(const std::string& key, std::shared_ptr<shijing::DecodedFrame> frame) {
+    frameCache_.put(key, std::move(frame));
 }
 
 void MainWindow::CacheClear() {
     frameCache_.clear();
-    frameCacheLru_.clear();
-    frameCacheBytes_ = 0;
 }
 
 void MainWindow::BeginSelection(const shijing::FileEntry& entry, int index) {
     debugLog(L"BeginSelection " + entry.name);
     if (closed_ || entries_.empty()) return;
+    NoteUserActivity();
     selectedIndex_ = index;
+    currentFrameCacheKey_.clear();
     if (presentedIsError_) {
         presentedIsError_ = false;
         errorContext_ = ErrorContext::None;
@@ -906,6 +967,7 @@ void MainWindow::BeginSelection(const shijing::FileEntry& entry, int index) {
     }
     CancelFrameJobs();
     CancelPrefetchJobs();
+    ResetAnimationState();
     loadingDetail_ = false;
     detailFailed_ = false;
     refreshingFit_ = false;
@@ -921,13 +983,14 @@ void MainWindow::BeginSelection(const shijing::FileEntry& entry, int index) {
     gate_.select(ticket);
 
     const auto dims = FitTargetDims();
-    const std::wstring cacheKey = MakeCacheKey(entry, shijing::DecodeQuality::Fit, dims.first, dims.second);
+    const std::string cacheKey = MakeCacheKey(entry, shijing::DecodeQuality::Fit, dims.first, dims.second);
     UpdateAllUi();
     PrefetchNeighbors(index, dims.first, dims.second);
 
     if (auto cached = CacheGet(cacheKey)) {
         if (gate_.accept(ticket, shijing::DecodeQuality::Fit)) {
             if (PresentFrame(cached, ticket, shijing::DecodeQuality::Fit, true, steadyMs())) {
+                currentFrameCacheKey_ = cacheKey;
                 return;
             }
         }
@@ -958,9 +1021,12 @@ void MainWindow::PrefetchNeighbors(int centerIndex, std::uint32_t tw, std::uint3
         const int idx = centerIndex + delta;
         if (idx < 0 || idx >= n) continue;
         const auto& entry = entries_[static_cast<std::size_t>(idx)];
-        const std::wstring key = MakeCacheKey(entry, shijing::DecodeQuality::Fit, tw, th);
-        if (frameCache_.find(key) != frameCache_.end()) continue;
+        const std::string key = MakeCacheKey(entry, shijing::DecodeQuality::Fit, tw, th);
+        if (frameCache_.get(key) != nullptr) continue;
         if (prefetchInFlight_.find(key) != prefetchInFlight_.end()) continue;
+        const std::uint64_t estimate = static_cast<std::uint64_t>(tw) * static_cast<std::uint64_t>(th) * 4ULL;
+        if (!prefetchBudget_.tryReserve(estimate)) continue; // 预算满：跳过这一邻居，不阻塞交互解码
+        auto idHolder = std::make_shared<std::atomic<std::uint64_t>>(0);
         prefetchInFlight_.insert(key);
         shijing::imaging::DecodeOptions opts;
         opts.path = entry.path;
@@ -970,20 +1036,34 @@ void MainWindow::PrefetchNeighbors(int centerIndex, std::uint32_t tw, std::uint3
         auto weak = get_weak();
         auto queue = dispatcher_;
         const auto session = activeFolderSession_;
-        const std::uint64_t id = decode_.submit(shijing::app::DecodePriority::Prefetch, std::move(opts),
-            [weak, queue, session, key](const shijing::imaging::DecodeOutcome& outcome) {
+        std::uint64_t id = 0;
+        try {
+            id = decode_.submit(shijing::app::DecodePriority::Prefetch, std::move(opts),
+            [weak, queue, session, key, idHolder](const shijing::imaging::DecodeOutcome& outcome) {
                 auto shared = std::make_shared<shijing::imaging::DecodeOutcome>(outcome);
-                queue.TryEnqueue([weak, session, key, shared]() {
-                    if (auto self = weak.get()) self->OnPrefetchResult(session, key, *shared);
+                queue.TryEnqueue([weak, session, key, shared, idHolder]() {
+                    if (auto self = weak.get()) {
+                        self->OnPrefetchResult(session, key, idHolder->load(std::memory_order_acquire), *shared);
+                    }
                 });
             });
+        } catch (...) {
+            prefetchInFlight_.erase(key);
+            prefetchBudget_.release(estimate);
+            throw;
+        }
+        // submit 返回后 UI 线程才会处理排队的完成回调，因此 holder 在 OnPrefetchResult 前已写入。
+        idHolder->store(id, std::memory_order_release);
         prefetchJobIds_.push_back(id);
+        prefetchJobBytes_[id] = estimate;
     }
 }
 
-void MainWindow::OnPrefetchResult(std::uint64_t session, const std::wstring& cacheKey, const shijing::imaging::DecodeOutcome& outcome) {
-    if (closed_ || session != activeFolderSession_) return;
+void MainWindow::OnPrefetchResult(std::uint64_t session, const std::string& cacheKey, std::uint64_t jobId, const shijing::imaging::DecodeOutcome& outcome) {
+    // 只有本次登记仍存在才释放/处理；取消或新目录已经整体释放过时不会双释放。
+    if (!ReleasePrefetchReservation(jobId)) return;
     prefetchInFlight_.erase(cacheKey);
+    if (closed_ || session != activeFolderSession_) return;
     if (!outcome.ok) return;
     auto frame = std::make_shared<shijing::DecodedFrame>(outcome.frame);
     if (frame->meta.sourceWidth == 0) frame->meta.sourceWidth = frame->meta.width;
@@ -991,7 +1071,7 @@ void MainWindow::OnPrefetchResult(std::uint64_t session, const std::wstring& cac
     CachePut(cacheKey, std::move(frame));
 }
 
-void MainWindow::OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::wstring& cacheKey, bool cacheHit) {
+void MainWindow::OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::string& cacheKey, bool cacheHit) {
     debugLog(L"OnFitResult ok=" + std::to_wstring(outcome.ok ? 1 : 0));
     (void)cacheHit;
     if (closed_) return;
@@ -1007,7 +1087,9 @@ void MainWindow::OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOut
     if (frame->meta.sourceHeight == 0) frame->meta.sourceHeight = frame->meta.height;
     CachePut(cacheKey, frame);
     if (!gate_.accept(ticket, shijing::DecodeQuality::Fit)) return;
-    if (!PresentFrame(frame, ticket, shijing::DecodeQuality::Fit, false, steadyMs())) {
+    if (PresentFrame(frame, ticket, shijing::DecodeQuality::Fit, false, steadyMs())) {
+        currentFrameCacheKey_ = cacheKey;
+    } else {
         if (closed_) return;
         if (!hasCurrentFrame_) {
             shijing::ViewerError err;
@@ -1019,7 +1101,7 @@ void MainWindow::OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOut
     }
 }
 
-void MainWindow::OnDetailResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::wstring& cacheKey) {
+void MainWindow::OnDetailResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::string& cacheKey) {
     if (closed_) return;
     if (!gate_.wanted() || !(*gate_.wanted() == ticket)) return;
     detailJobId_ = 0;
@@ -1037,7 +1119,9 @@ void MainWindow::OnDetailResult(shijing::Ticket ticket, shijing::imaging::Decode
     if (frame->meta.sourceHeight == 0) frame->meta.sourceHeight = frame->meta.height;
     if (frame->pixels.size() <= 24u * 1024u * 1024u) CachePut(cacheKey, frame);
     if (gate_.accept(ticket, shijing::DecodeQuality::Detail)) {
-        PresentFrame(frame, ticket, shijing::DecodeQuality::Detail, false, steadyMs());
+        if (PresentFrame(frame, ticket, shijing::DecodeQuality::Detail, false, steadyMs())) {
+            currentFrameCacheKey_ = cacheKey;
+        }
     }
 }
 
@@ -1053,6 +1137,14 @@ bool MainWindow::NeedsDetailNow() const {
 }
 
 void MainWindow::EnsureDetailIfNeeded() {
+    if (animated_) {
+        // 动画不走静图 Detail 路径：暂停态缩放时按 Detail 重取当前动画帧，播放中由下一帧按需选质量。
+        if (animationLoaded_ && !animationPlaying_ && !animInFlight_ && hasCurrentFrame_ && NeedsDetailNow() &&
+            gate_.shownQuality() < static_cast<int>(shijing::DecodeQuality::Detail)) {
+            RequestAnimationFrame(animationFrame_);
+        }
+        return;
+    }
     if (!NeedsDetailNow()) return;
     if (loadingDetail_ || gate_.shownQuality() >= static_cast<int>(shijing::DecodeQuality::Detail)) return;
     if (gate_.shownQuality() < 0) return;
@@ -1060,6 +1152,7 @@ void MainWindow::EnsureDetailIfNeeded() {
 }
 
 void MainWindow::RequestDetail() {
+    if (animated_) return; // 动画帧由 RequestAnimationFrame 选择 Fit/Detail 质量
     if (closed_ || loadingDetail_ || !hasCurrentFrame_ || presentedIndex_ != selectedIndex_ || loadingTarget_) return;
     const shijing::FileEntry* entry = SelectedEntry();
     if (!entry) return;
@@ -1074,8 +1167,10 @@ void MainWindow::RequestDetail() {
     opts.quality = shijing::DecodeQuality::Detail;
     opts.targetWidth = 0;
     opts.targetHeight = 0;
+    // GPU 预算 128 MiB：Detail BGRA 单帧最多约 33.5M 像素；更大的图由解码器降级为 limitedPreview。
+    opts.maxOutputPixels = shijing::cache::kGpuFrameCacheCapBytes / 4ULL;
     const shijing::Ticket ticket = desiredTicket_;
-    const std::wstring key = MakeCacheKey(*entry, shijing::DecodeQuality::Detail, 0, 0);
+    const std::string key = MakeCacheKey(*entry, shijing::DecodeQuality::Detail, 0, 0);
     auto weak = get_weak();
     auto queue = dispatcher_;
     detailJobId_ = decode_.submit(shijing::app::DecodePriority::Interactive, std::move(opts),
@@ -1129,6 +1224,7 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
     }
 
     gate_.commit(ticket, quality);
+    if (processToFirstFrameMs_ < 0.0) processToFirstFrameMs_ = static_cast<double>(processUptimeMs());
     const bool newTargetPresented = loadingTarget_;
     if (newTargetPresented && requestStartMs_ > 0.0) {
         lastPresentLatencyMs_ = std::max(0.0, steadyMs() - requestStartMs_);
@@ -1144,6 +1240,17 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
     loadingTarget_ = false;
     refreshingFit_ = false;
     frameIsNative_ = frame->meta.width >= frame->meta.sourceWidth && frame->meta.height >= frame->meta.sourceHeight;
+    // 动画：首帧解码成功（含缓存命中）后记录动画状态并在后台探测完整信息；不阻塞首帧/UI。
+    if (frame->meta.animated && frame->meta.frameCount > 1 && !gridMode_) {
+        if (!animated_ && !animProbePending_) animated_ = true;
+        if (frame->meta.frameIndex != shijing::imaging::kDefaultImageFrame) animationFrame_ = frame->meta.frameIndex;
+        if (!animationLoaded_ && !animProbePending_) {
+            if (const auto* se = SelectedEntry()) {
+                animProbePending_ = true;
+                StartAnimationProbe(selectionSerial_, activeFolderSession_, se->path);
+            }
+        }
+    }
     if (quality == shijing::DecodeQuality::Detail) {
         loadingDetail_ = false;
         detailFailed_ = false;
@@ -1157,14 +1264,18 @@ bool MainWindow::PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& fram
         loadingDetail_ = false;
         detailFailed_ = false;
     }
-    if (quality == shijing::DecodeQuality::Fit && canvasMetricsValid_ && !loadingDetail_ && !NeedsDetailNow()) {
+    if (quality == shijing::DecodeQuality::Fit && canvasMetricsValid_ && !loadingDetail_ && !NeedsDetailNow() &&
+        !(frame->meta.animated && frame->meta.frameCount > 1)) {
         const auto dims = FitTargetDims();
         PrefetchNeighbors(selectedIndex_, dims.first, dims.second);
     }
     UpdateLoadingChip();
     UpdateInfoPanel();
-    NextOperationMs();
-    OnProgressDebounce();
+    // 动画帧呈现不逐帧重置进度定时器：进度由切图/网格/关闭等时机保存；静态图保持原行为。
+    if (!(frame->meta.animated && frame->meta.frameCount > 1)) {
+        NextOperationMs();
+        OnProgressDebounce();
+    }
     return true;
 }
 
@@ -1174,6 +1285,8 @@ void MainWindow::HandleFitFailure(const shijing::ViewerError& errorRaw) {
     if (error.title.empty()) error.title = L"无法打开这张图片";
     fitJobId_ = 0;
     CancelPrefetchJobs();
+    ResetAnimationState();
+    currentFrameCacheKey_.clear();
     renderer_.clearFrame();
     fallbackImage_.Source(nullptr);
     fallbackSource_ = nullptr;
@@ -1197,6 +1310,11 @@ void MainWindow::OnResizeDebounce() {
     if (presentedIndex_ != selectedIndex_ || selectedIndex_ < 0) return;
     const shijing::FileEntry* entry = SelectedEntry();
     if (!entry) return;
+    if (animated_ && animationLoaded_) {
+        // 动画：播放中由下一帧按新尺寸取 Fit/Detail；暂停态按当前帧重新解码。
+        if (!animationPlaying_ && !animInFlight_) RequestAnimationFrame(animationFrame_);
+        return;
+    }
     EnsureDetailIfNeeded();
     if (!viewport_.fitMode() || refreshingFit_ || !renderer_.hasFrame()) {
         if (!refreshingFit_ && viewport_.fitMode()) {
@@ -1222,11 +1340,14 @@ void MainWindow::OnResizeDebounce() {
     desiredTicket_.view = viewSerial_;
     gate_.select(desiredTicket_);
     const auto dims = FitTargetDims();
-    const std::wstring cacheKey = MakeCacheKey(*entry, shijing::DecodeQuality::Fit, dims.first, dims.second);
+    const std::string cacheKey = MakeCacheKey(*entry, shijing::DecodeQuality::Fit, dims.first, dims.second);
     UpdateLoadingChip();
     if (auto cached = CacheGet(cacheKey)) {
         if (gate_.accept(desiredTicket_, shijing::DecodeQuality::Fit)) {
-            if (PresentFrame(cached, desiredTicket_, shijing::DecodeQuality::Fit, true, steadyMs())) return;
+            if (PresentFrame(cached, desiredTicket_, shijing::DecodeQuality::Fit, true, steadyMs())) {
+                currentFrameCacheKey_ = cacheKey;
+                return;
+            }
         }
     }
     if (!refreshingFit_) return;
@@ -1256,6 +1377,49 @@ void MainWindow::OnProgressDebounce() {
     }
 }
 
+// ============================================================ 空闲降内存
+
+void MainWindow::NoteUserActivity() {
+    lastInputActivityMs_ = steadyMs();
+}
+
+void MainWindow::OnIdleTick() {
+    if (closed_) return;
+    // 网格滚轮/滚动条没有回调到 MainWindow：用偏移变化作为用户活动，避免滚动中误裁剪。
+    const double gridOffset = grid_.verticalOffset();
+    if (std::abs(gridOffset - lastObservedGridOffset_) > 0.5) {
+        lastObservedGridOffset_ = gridOffset;
+        NoteUserActivity();
+    }
+    RefreshDiskCacheStatsLabel(); // 设置对话框打开时实时刷新磁盘占用
+    if (!loaded_ || closed_) return;
+    const double now = steadyMs();
+    if (lastInputActivityMs_ <= 0.0) { lastInputActivityMs_ = now; return; }
+    if (idleDelayMs_ < 0.0) return;
+    if (now - lastInputActivityMs_ < idleDelayMs_) return;
+    if (lastIdleTrimAtMs_ >= lastInputActivityMs_) return; // 本次空闲周期已裁剪，等下一次用户活动
+    PerformIdleTrim();
+}
+
+void MainWindow::PerformIdleTrim() {
+    if (closed_) return;
+    const double now = steadyMs();
+    CancelPrefetchJobs(); // 取消未完成预读并释放在途预算
+    const bool hasFrame = hasCurrentFrame_ && renderer_.hasFrame();
+    const std::uint64_t keepBytes = hasFrame ? static_cast<std::uint64_t>(renderer_.frame().pixels.size()) : 0;
+    if (hasFrame && !currentFrameCacheKey_.empty()) {
+        frameCache_.trimTo(keepBytes, currentFrameCacheKey_); // 保留当前帧
+    } else {
+        frameCache_.trimTo(keepBytes);
+    }
+    // 仅清内存缩略图映射；可视 Image 仍持有引用，渲染帧不清。
+    thumbSources_.clear();
+    thumbLru_.clear();
+    (void)SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    ++idleTrimCount_;
+    lastIdleTrimAtMs_ = now;
+}
+
 // ============================================================ 缩略图
 
 void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t tw, std::uint32_t th, ThumbnailCallback callback) {
@@ -1277,6 +1441,25 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
         pit->second.callbacks.push_back(std::move(callback));
         return;
     }
+    // 磁盘缓存键与内存键独立：内存键沿用旧语义，磁盘键用稳定 128-bit 哈希（目标尺寸/文件版本）。
+    const std::shared_ptr<shijing::cache::DiskThumbnailCache> diskCache = thumbDiskCache_;
+    const std::string diskKey = diskCache ? shijing::cache::makeThumbnailKey(entry, tw, th) : std::string{};
+    if (diskCache && diskCache->enabled()) {
+        shijing::DecodedFrame cachedFrame;
+        if (diskCache->get(diskKey, cachedFrame)) {
+            SoftwareBitmapSource cachedSource{ nullptr };
+            try { cachedSource = MakeSoftwareBitmapSource(cachedFrame).try_as<SoftwareBitmapSource>(); } catch (...) { cachedSource = nullptr; }
+            if (cachedSource) {
+                thumbSources_.insert_or_assign(key, cachedSource);
+                thumbLru_.remove(key);
+                thumbLru_.push_front(key);
+                TrimThumbnailCache();
+                callback(cachedSource);
+                return;
+            }
+            // 磁盘帧存在但无法构造位图源时继续走解码，不向调用方回调空源。
+        }
+    }
     auto& pending = thumbPending_[key];
     pending.callbacks.push_back(std::move(callback));
     shijing::imaging::DecodeOptions opts;
@@ -1288,8 +1471,12 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
     auto weak = get_weak();
     auto queue = dispatcher_;
     decode_.submit(shijing::app::DecodePriority::Thumbnail, std::move(opts),
-        [weak, queue, key](const shijing::imaging::DecodeOutcome& outcome) {
+        [weak, queue, key, diskCache, diskKey](const shijing::imaging::DecodeOutcome& outcome) {
             auto shared = std::make_shared<shijing::imaging::DecodeOutcome>(outcome);
+            // 在解码工作线程落盘（含 Flush），避免 UI 线程写盘；捕获 shared_ptr 防止窗口关闭竞态。
+            if (shared->ok && diskCache && diskCache->enabled()) {
+                (void)diskCache->put(diskKey, shared->frame);
+            }
             queue.TryEnqueue([weak, key, shared]() {
                 auto self = weak.get();
                 if (!self) return;
@@ -1303,6 +1490,7 @@ void MainWindow::RequestThumbnail(const shijing::FileEntry& entry, std::uint32_t
                 }
                 if (src) {
                     self->thumbSources_.insert_or_assign(key, src);
+                    self->thumbLru_.remove(key);
                     self->thumbLru_.push_front(key);
                     self->TrimThumbnailCache();
                 }
@@ -1345,6 +1533,7 @@ void MainWindow::UpdateAllUi() {
     UpdateInfoPanel();
     debugLog(L"UpdateAllUi: header/nav/zoom/info done");
     UpdateModeButtons();
+    UpdateAnimationUi();
     UpdateLoadingChip();
     UpdateEmptyState();
     UpdateCanvasVisibility();
@@ -1531,6 +1720,7 @@ void MainWindow::UpdateEmptyState() {
 void MainWindow::ShowInitialEmpty() {
     CancelFrameJobs();
     CancelPrefetchJobs();
+    ResetAnimationState();
     entries_.clear();
     entriesComplete_ = true;
     selectedIndex_ = -1;
@@ -1561,6 +1751,7 @@ void MainWindow::ShowInitialEmpty() {
 }
 
 void MainWindow::ShowEmptyFolder() {
+    ResetAnimationState();
     selectedIndex_ = -1;
     presentedIndex_ = -1;
     presentedIsError_ = false;
@@ -1642,4 +1833,301 @@ void MainWindow::HandleErrorNext() {
 void MainWindow::HandleErrorSecondary() {
     if (errorContext_ == ErrorContext::File) OpenImagePicker();
     else OpenFolderPicker();
+}
+
+bool MainWindow::SystemHighContrastOn() const {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
+// ============================================================ 动画播放（GIF / 动画 WebP / APNG）
+
+void MainWindow::ResetAnimationState() {
+    if (animTimer_) animTimer_.Stop();
+    if (animJobId_) { decode_.cancel(animJobId_); animJobId_ = 0; }
+    animInFlight_ = false;
+    animInFlightFrame_ = 0;
+    animProbePending_ = false;
+    animated_ = false;
+    animationLoaded_ = false;
+    animInfo_ = shijing::imaging::AnimationInfo{};
+    animationFrame_ = 0;
+    animationPlaying_ = false;
+    animationLoopsCompleted_ = 0;
+    UpdateAnimationUi();
+}
+
+std::uint32_t MainWindow::AnimationFrameDurationMs() const {
+    if (!animationLoaded_ || animInfo_.frameDurationsMs.empty()) return 100;
+    const std::uint32_t idx = animationFrame_ < animInfo_.frameDurationsMs.size() ? animationFrame_ : 0;
+    const std::uint32_t ms = animInfo_.frameDurationsMs[idx];
+    return ms == 0 ? 100 : ms;
+}
+
+shijing::DecodeQuality MainWindow::AnimationFrameQuality() const {
+    return NeedsDetailNow() ? shijing::DecodeQuality::Detail : shijing::DecodeQuality::Fit;
+}
+
+void MainWindow::UpdateAnimationUi() {
+    const bool show = animated_ && animationLoaded_ && !gridMode_ && !closed_;
+    auto apply = [this, show](const mxc::Button& button) {
+        if (!button) return;
+        button.Visibility(show ? Visibility::Visible : Visibility::Collapsed);
+        button.IsEnabled(show && hasCurrentFrame_ && !loadingTarget_);
+        if (auto ic = button.Content().try_as<FontIcon>()) {
+            ic.Glyph(animationPlaying_ ? L"\uE769" : L"\uE768");
+        }
+        const std::wstring name = animationPlaying_ ? L"暂停动画" : L"播放动画";
+        setAutomationName(button, name);
+        setToolTip(button, name + L" (Space)");
+        setAutomationHelp(button, name + L" (Space)");
+    };
+    apply(playPauseBtn_);
+    apply(quickPlayPauseBtn_);
+}
+
+void MainWindow::StartAnimationProbe(std::uint64_t selSerial, std::uint64_t folderSerial, const std::wstring& path) {
+    auto weak = get_weak();
+    auto queue = dispatcher_;
+    try {
+        std::thread([weak, queue, selSerial, folderSerial, path]() {
+            ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            shijing::ViewerError err;
+            auto info = shijing::imaging::probeAnimation(path, &err);
+            ::CoUninitialize();
+            queue.TryEnqueue([weak, selSerial, folderSerial, info, err]() {
+                if (auto self = weak.get()) self->OnAnimationProbed(selSerial, folderSerial, info, err);
+            });
+        }).detach();
+    } catch (...) {
+        animProbePending_ = false;
+    }
+}
+
+void MainWindow::OnAnimationProbed(std::uint64_t selSerial, std::uint64_t folderSerial, shijing::imaging::AnimationInfo info, const shijing::ViewerError& error) {
+    if (closed_ || gridMode_) return;
+    if (selSerial != selectionSerial_ || folderSerial != activeFolderSession_) return;
+    animProbePending_ = false;
+    if (!error.message.empty() || !info.isAnimated || info.frameCount <= 1) {
+        // 探测失败/实际不可播放：按静图处理，不显示动画控件。
+        debugLog(L"animation probe failed or not animated");
+        if (animTimer_) animTimer_.Stop();
+        if (animJobId_) { decode_.cancel(animJobId_); animJobId_ = 0; }
+        animInFlight_ = false;
+        animated_ = false;
+        animationLoaded_ = false;
+        animationPlaying_ = false;
+        UpdateAnimationUi();
+        UpdateAllUi();
+        return;
+    }
+    if (info.frameDurationsMs.size() < info.frameCount) info.frameDurationsMs.resize(info.frameCount, 100);
+    if (info.totalDurationMs == 0) {
+        std::uint32_t total = 0;
+        for (int i = 0; i < static_cast<int>(info.frameCount) && i < static_cast<int>(info.frameDurationsMs.size()); ++i) {
+            total += info.frameDurationsMs[static_cast<std::size_t>(i)] == 0 ? 100 : info.frameDurationsMs[static_cast<std::size_t>(i)];
+        }
+        info.totalDurationMs = total;
+    }
+    animInfo_ = std::move(info);
+    animationLoaded_ = true;
+    animationLoopsCompleted_ = 0;
+    if (animationFrame_ >= animInfo_.frameCount) animationFrame_ = 0;
+    debugLog(L"animation probe loaded frames=" + std::to_wstring(animInfo_.frameCount));
+    UpdateAllUi();
+    // 探测成功即自动播放（从已显示的首个播放帧继续）。
+    AnimationPlay();
+}
+
+void MainWindow::AnimationPlay() {
+    if (closed_ || gridMode_ || !animated_ || !animationLoaded_ || !hasCurrentFrame_) return;
+    if (animTimer_) animTimer_.Stop();
+    animationPlaying_ = true;
+    // loopCount>0 且已完成全部播放次数并停在末帧：再次播放从头开始。
+    if (animInfo_.loopCount > 0 && animationLoopsCompleted_ >= animInfo_.loopCount) {
+        animationLoopsCompleted_ = 0;
+        if (!animInFlight_) RequestAnimationFrame(0);
+        UpdateAnimationUi();
+        UpdateInfoPanel();
+        return;
+    }
+    ScheduleAnimationTimer();
+    UpdateAnimationUi();
+    UpdateInfoPanel();
+}
+
+void MainWindow::AnimationPause() {
+    if (animTimer_) animTimer_.Stop();
+    const bool hadInFlight = animInFlight_;
+    if (animJobId_) { decode_.cancel(animJobId_); animJobId_ = 0; }
+    animInFlight_ = false;
+    animInFlightFrame_ = 0;
+    const bool wasPlaying = animationPlaying_;
+    animationPlaying_ = false;
+    if ((wasPlaying || hadInFlight) && animated_ && animationLoaded_) {
+        // 使在途动画帧结果失效，同时不改变当前已呈现的帧与视口。
+        ++viewSerial_;
+        desiredTicket_.view = viewSerial_;
+        gate_.select(desiredTicket_);
+    }
+    UpdateAnimationUi();
+    UpdateInfoPanel();
+}
+
+void MainWindow::ToggleAnimationPlayback() {
+    if (animationPlaying_) AnimationPause();
+    else AnimationPlay();
+}
+
+bool MainWindow::AnimationSeek(int frameIndex) {
+    if (closed_ || gridMode_ || !animated_ || !animationLoaded_) return false;
+    if (frameIndex < 0 || frameIndex >= static_cast<int>(animInfo_.frameCount)) return false;
+    // 命令语义：seek 先暂停，再请求并呈现指定帧；播放状态保持暂停（用 anim_play/Space 恢复）。
+    AnimationPause();
+    animationLoopsCompleted_ = 0;
+    RequestAnimationFrame(static_cast<std::uint32_t>(frameIndex));
+    return true;
+}
+
+void MainWindow::ScheduleAnimationTimer() {
+    if (!animTimer_ || closed_ || gridMode_ || !animated_ || !animationLoaded_ || !animationPlaying_) return;
+    const double ms = std::clamp(static_cast<double>(AnimationFrameDurationMs()), 20.0, 60000.0);
+    animTimer_.Stop();
+    animTimer_.Interval(std::chrono::milliseconds(static_cast<int>(std::lround(ms))));
+    animTimer_.Start();
+}
+
+void MainWindow::OnAnimationTimer() {
+    if (closed_ || gridMode_ || !animated_ || !animationLoaded_ || !animationPlaying_ || animInFlight_) return;
+    const std::uint32_t count = animInfo_.frameCount;
+    if (count <= 1) { animationPlaying_ = false; UpdateAnimationUi(); return; }
+    if (animationFrame_ + 1 >= count) {
+        if (animInfo_.loopCount > 0 && animationLoopsCompleted_ + 1 >= animInfo_.loopCount) {
+            // 已播完 loopCount 轮：停在最后一帧。
+            ++animationLoopsCompleted_;
+            animationPlaying_ = false;
+            UpdateAnimationUi();
+            UpdateInfoPanel();
+            return;
+        }
+        ++animationLoopsCompleted_;
+        RequestAnimationFrame(0);
+    } else {
+        RequestAnimationFrame(animationFrame_ + 1);
+    }
+}
+
+void MainWindow::RequestAnimationFrame(std::uint32_t frameIndex) {
+    if (closed_ || gridMode_ || !animated_ || !animationLoaded_) return;
+    const std::uint32_t count = animInfo_.frameCount;
+    if (count <= 1) return;
+    frameIndex = frameIndex % count;
+    const shijing::FileEntry* entry = SelectedEntry();
+    if (!entry || selectedIndex_ != presentedIndex_ || !hasCurrentFrame_ || loadingTarget_) return;
+    if (animInFlight_) {
+        if (animJobId_) decode_.cancel(animJobId_);
+        animJobId_ = 0;
+        animInFlight_ = false;
+    }
+    NoteUserActivity();
+    const shijing::DecodeQuality quality = AnimationFrameQuality();
+    shijing::Ticket ticket = desiredTicket_;
+    ++viewSerial_;
+    ticket.view = viewSerial_;
+    desiredTicket_ = ticket;
+    // 同质量的新动画帧也需上屏：select 重置 shownQuality；已有帧/视口保持不变。
+    gate_.select(ticket);
+    std::uint32_t tw = 0, th = 0;
+    std::string key;
+    if (quality == shijing::DecodeQuality::Detail) {
+        key = MakeCacheKey(*entry, quality, 0, 0, frameIndex);
+    } else {
+        const auto dims = FitTargetDims();
+        tw = dims.first;
+        th = dims.second;
+        key = MakeCacheKey(*entry, quality, tw, th, frameIndex);
+    }
+    if (auto cached = CacheGet(key)) {
+        if (gate_.accept(ticket, quality)) {
+            if (PresentFrame(cached, ticket, quality, true, steadyMs())) {
+                currentFrameCacheKey_ = key;
+                animationFrame_ = frameIndex;
+                animInFlight_ = false;
+                animInFlightFrame_ = 0;
+                UpdateAnimationUi();
+                UpdateInfoPanel();
+                if (animationPlaying_) ScheduleAnimationTimer();
+                return;
+            }
+        }
+    }
+    shijing::imaging::DecodeOptions opts;
+    opts.path = entry->path;
+    opts.quality = quality;
+    opts.targetWidth = tw;
+    opts.targetHeight = th;
+    opts.frameIndex = frameIndex;
+    if (quality == shijing::DecodeQuality::Detail) {
+        // 沿用静图 Detail 的 GPU 预算：单帧 BGRA 最多 128 MiB / 4；更大的图由解码器降级。
+        opts.maxOutputPixels = shijing::cache::kGpuFrameCacheCapBytes / 4ULL;
+    }
+    animInFlight_ = true;
+    animInFlightFrame_ = frameIndex;
+    auto weak = get_weak();
+    auto queue = dispatcher_;
+    animJobId_ = decode_.submit(shijing::app::DecodePriority::Interactive, std::move(opts),
+        [weak, queue, ticket, frameIndex, quality, key](const shijing::imaging::DecodeOutcome& outcome) {
+            auto shared = std::make_shared<shijing::imaging::DecodeOutcome>(outcome);
+            queue.TryEnqueue([weak, ticket, frameIndex, quality, key, shared]() {
+                if (auto self = weak.get()) self->OnAnimationFrameResult(ticket, frameIndex, quality, key, std::move(*shared));
+            });
+        });
+}
+
+void MainWindow::OnAnimationFrameResult(shijing::Ticket ticket, std::uint32_t frameIndex, shijing::DecodeQuality quality, const std::string& cacheKey, shijing::imaging::DecodeOutcome outcome) {
+    if (closed_) return;
+    if (!animated_ || !animationLoaded_ || gridMode_) return;
+    if (!gate_.wanted() || !(*gate_.wanted() == ticket)) return;
+    animInFlight_ = false;
+    animInFlightFrame_ = 0;
+    animJobId_ = 0;
+    if (!outcome.ok) {
+        if (outcome.error.message.find(L"取消") != std::wstring::npos) return;
+        debugLog(L"animation frame decode failed");
+        animationPlaying_ = false;
+        UpdateAnimationUi();
+        UpdateInfoPanel();
+        return;
+    }
+    auto frame = std::make_shared<shijing::DecodedFrame>(std::move(outcome.frame));
+    if (frame->meta.sourceWidth == 0) frame->meta.sourceWidth = frame->meta.width;
+    if (frame->meta.sourceHeight == 0) frame->meta.sourceHeight = frame->meta.height;
+    // 校验返回帧号与请求一致（海报哨兵仅用于显式海报请求；本路径均为播放帧）。
+    if (frame->meta.frameIndex != frameIndex) {
+        debugLog(L"animation frame index mismatch");
+        animationPlaying_ = false;
+        UpdateAnimationUi();
+        UpdateInfoPanel();
+        return;
+    }
+    CachePut(cacheKey, frame);
+    if (!gate_.accept(ticket, quality)) return;
+    const shijing::FileEntry* entry = SelectedEntry();
+    if (!entry || selectedIndex_ != presentedIndex_ || !hasCurrentFrame_) return;
+    if (!PresentFrame(frame, ticket, quality, false, steadyMs())) {
+        animationPlaying_ = false;
+        UpdateAnimationUi();
+        UpdateInfoPanel();
+        return;
+    }
+    currentFrameCacheKey_ = cacheKey;
+    animationFrame_ = frameIndex;
+    UpdateAnimationUi();
+    UpdateInfoPanel();
+    NoteUserActivity();
+    if (animationPlaying_) ScheduleAnimationTimer();
 }

@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(WicDecodeTest LANGUAGES CXX)
 
 # 独立测试工程：直接编译生产实现 src/Shijing.App/Imaging/WicDecoder.cpp（不复制代码）。
+# WicDecoder.cpp 同时包含 GIF/WebP/APNG 动画容器解析、逐帧合成与 WIC 静图/动画解码
+# （单一翻译单元，App 工程的 **\*.cpp 自动纳入时不会新增需要 PCH 配置的 .cpp）。
 # 用法（仓库根目录）:
 #   cmake -S tests/WicDecodeTest -B out/wic-agent -G "Visual Studio 17 2022" -A x64
 #   cmake --build out/wic-agent --config Debug

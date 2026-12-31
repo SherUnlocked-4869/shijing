@@ -88,6 +88,17 @@ if ((Test-Path -LiteralPath $cmake) -and (Test-Path -LiteralPath $ctest)) {
 } else { $storageDetail = '未找到 cmake/ctest' }
 Add-Result 'StorageTests' $storageOk $storageDetail $storageLog
 
+# ---------------------------------------------------------------- 3b. 缓存/预算模块（磁盘缩略图缓存、FrameCache、BudgetTracker、IdleTrim）
+$cacheLog = Join-Path $logDir "cache-$Configuration.log"
+$cacheScript = Join-Path $root 'tests\CacheTests\run-tests.ps1'
+if (Test-Path -LiteralPath $cacheScript) {
+    $cacheOut = & pwsh -NoProfile -ExecutionPolicy Bypass -File $cacheScript -Config $Configuration 2>&1
+    $cacheCode = $LASTEXITCODE
+    $cacheOut | Set-Content -LiteralPath $cacheLog -Encoding UTF8
+    $cacheOut | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
+    Add-Result 'CacheTests' ($cacheCode -eq 0) ("exit=$cacheCode；日志 $cacheLog") $cacheLog
+} else { Add-Result 'CacheTests' $false '缺少 tests/CacheTests/run-tests.ps1' '' }
+
 # ---------------------------------------------------------------- 4. UI 集成（真实 WinUI 窗口 + 自动化通道）
 $uiLog = Join-Path $logDir "ui-$Configuration.log"
 $appExe = Join-Path $root "out\$Configuration\$Platform\app\Shijing.App.exe"

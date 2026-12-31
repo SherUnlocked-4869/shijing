@@ -110,6 +110,21 @@ FileEntry describeFileEntry(const std::wstring& filePath, const std::wstring& re
     return e;
 }
 
+std::wstring directoryIdentityKey(const std::wstring& directory) {
+    if (directory.empty()) return {};
+    HANDLE h = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    std::wstring key;
+    if (GetFileInformationByHandle(h, &info)) {
+        const std::uint64_t index = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+        key = makeFileIdentityKey(info.dwVolumeSerialNumber, index);
+    }
+    CloseHandle(h);
+    return key;
+}
+
 FolderSnapshot enumerateFolder(const std::wstring& directoryRaw, std::uint64_t session, std::uint64_t seq,
                                SortSpec sort, int artificialDelayMs) {
     FolderSnapshot snap;
@@ -143,6 +158,69 @@ FolderSnapshot enumerateFolder(const std::wstring& directoryRaw, std::uint64_t s
         snap.error.title = L"无法访问文件夹";
         snap.error.message = L"所选路径不是文件夹";
         return snap;
+    }
+
+    // 性能路径：用目录句柄的 FileIdBothDirectoryInfo 一次枚举拿到名字/大小/时间/文件 ID，
+    // 避免对每个文件 CreateFile+GetFileInformationByHandle（万张目录下这是枚举的主要开销）。
+    // 不支持该信息类的文件系统/远端路径失败时回退到 FindFirstFileExW 通用路径。
+    {
+        HANDLE dirHandle = CreateFileW(directoryRaw.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (dirHandle != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION dirInfo{};
+            bool fastOk = GetFileInformationByHandle(dirHandle, &dirInfo) != FALSE;
+            std::vector<FileEntry> fastEntries;
+            if (fastOk) {
+                const std::uint64_t volumeSerial = dirInfo.dwVolumeSerialNumber;
+                std::vector<BYTE> buffer(64 * 1024);
+                std::wstring prefix = directoryRaw;
+                if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix.push_back(L'\\');
+                for (;;) {
+                    const BOOL got = GetFileInformationByHandleEx(dirHandle, FileIdBothDirectoryInfo, buffer.data(),
+                                                                   static_cast<DWORD>(buffer.size()));
+                    if (!got) {
+                        const DWORD err = GetLastError();
+                        if (err == ERROR_NO_MORE_FILES) break;
+                        if (err == ERROR_MORE_DATA && buffer.size() < 1024 * 1024) { buffer.resize(buffer.size() * 2); continue; }
+                        fastOk = false;
+                        break;
+                    }
+                    BYTE* ptr = buffer.data();
+                    for (;;) {
+                        const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(ptr);
+                        const std::wstring name(info->FileName, info->FileNameLength / sizeof(WCHAR));
+                        if (name != L"." && name != L".." && (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                            isSupportedImageName(name)) {
+                            FileEntry e;
+                            e.path = normalizeDisplayPath(prefix + name);
+                            e.name = name;
+                            e.relativePath = normalizeRelativePath(name);
+                            e.format = formatFromExtension(fileExtensionLower(name));
+                            e.revision.identityKey = makeFileIdentityKey(volumeSerial, static_cast<std::uint64_t>(info->FileId.QuadPart));
+                            e.revision.relativePath = e.relativePath;
+                            e.revision.size = info->EndOfFile.QuadPart;
+                            FILETIME ft{};
+                            ft.dwLowDateTime = info->LastWriteTime.LowPart;
+                            ft.dwHighDateTime = info->LastWriteTime.HighPart;
+                            e.revision.modifiedMs = filetimeToUnixMs(ft);
+                            e.revision.changeGen = 0;
+                            fastEntries.push_back(std::move(e));
+                        }
+                        if (info->NextEntryOffset == 0) break;
+                        ptr += info->NextEntryOffset;
+                    }
+                }
+            }
+            CloseHandle(dirHandle);
+            if (fastOk) {
+                sortEntries(fastEntries, sort);
+                snap.entries = std::move(fastEntries);
+                snap.complete = true;
+                snap.accessible = true;
+                return snap;
+            }
+        }
     }
 
     std::wstring pattern = directoryRaw;

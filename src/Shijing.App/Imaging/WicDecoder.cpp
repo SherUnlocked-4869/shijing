@@ -28,6 +28,7 @@
 #endif
 
 #include "WicDecoder.h"
+#include "AnimationDecoder.h"
 
 #ifndef NOMINMAX
 #  define NOMINMAX
@@ -52,6 +53,675 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+// ===========================================================================
+// 动画容器解析实现（GIF / 动画 WebP / APNG）。纯容器解析，不依赖 WIC。
+// 说明：解析器与 WIC 解码/合成放在同一翻译单元（PrecompiledHeader=NotUsing），
+// 这样 App 工程的 **\*.cpp + /Yu pch.h 不会误编译一个新 .cpp。
+// ===========================================================================
+namespace shijing::imaging::detail {
+namespace {
+
+ViewerError Bad(const std::wstring& message) {
+    ViewerError e;
+    e.code = ViewerError::Code::DecodeFailed;
+    e.title = L"图片解码失败";
+    e.message = message;
+    return e;
+}
+
+std::wstring Number(std::uint64_t v) { return std::to_wstring(v); }
+
+// ---------------------------------------------------------------------------
+// 小端/大端读取（带边界检查的 offset 只读视图）
+// ---------------------------------------------------------------------------
+struct View {
+    const ReadAt& read;
+    std::uint64_t size;
+
+    bool Bytes(std::uint64_t off, void* dst, std::size_t n) const {
+        if (off > size || n > size - off) return false;
+        return read(off, dst, n);
+    }
+    bool U8(std::uint64_t off, std::uint8_t& v) const {
+        if (off >= size) return false;
+        return read(off, &v, 1);
+    }
+    bool U16LE(std::uint64_t off, std::uint16_t& v) const {
+        std::uint8_t b[2];
+        if (!Bytes(off, b, 2)) return false;
+        v = static_cast<std::uint16_t>(b[0] | (static_cast<std::uint16_t>(b[1]) << 8));
+        return true;
+    }
+    bool U24LE(std::uint64_t off, std::uint32_t& v) const {
+        std::uint8_t b[3];
+        if (!Bytes(off, b, 3)) return false;
+        v = static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
+            (static_cast<std::uint32_t>(b[2]) << 16);
+        return true;
+    }
+    bool U32LE(std::uint64_t off, std::uint32_t& v) const {
+        std::uint8_t b[4];
+        if (!Bytes(off, b, 4)) return false;
+        v = static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
+            (static_cast<std::uint32_t>(b[2]) << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
+        return true;
+    }
+    bool U32BE(std::uint64_t off, std::uint32_t& v) const {
+        std::uint8_t b[4];
+        if (!Bytes(off, b, 4)) return false;
+        v = (static_cast<std::uint32_t>(b[0]) << 24) | (static_cast<std::uint32_t>(b[1]) << 16) |
+            (static_cast<std::uint32_t>(b[2]) << 8) | static_cast<std::uint32_t>(b[3]);
+        return true;
+    }
+};
+
+bool IsFourCC(const std::uint8_t* p, const char* cc) { return std::memcmp(p, cc, 4) == 0; }
+
+// 跳过一个 GIF 数据子块序列（size 字节 + 数据 ... 以 0 长度结束）。
+// 返回值：是否结构完整；total 为载荷字节总数（不含长度字节）。
+bool SkipGifSubBlocks(const View& v, std::uint64_t& pos, std::uint64_t* total = nullptr) {
+    std::uint64_t sum = 0;
+    for (;;) {
+        std::uint8_t n = 0;
+        if (!v.U8(pos, n)) return false;
+        ++pos;
+        if (n == 0) break;
+        if (pos > v.size || n > v.size - pos) return false;
+        pos += n;
+        sum += n;
+    }
+    if (total) *total = sum;
+    return true;
+}
+
+} // namespace
+
+// ===========================================================================
+// GIF
+// ===========================================================================
+bool ParseGif(const ReadAt& read, std::uint64_t fileSize, GifInfo& out, ViewerError& error) {
+    out = GifInfo{};
+    const View v{read, fileSize};
+    std::uint8_t hdr[6];
+    if (!v.Bytes(0, hdr, 6) || (std::memcmp(hdr, "GIF87a", 6) != 0 && std::memcmp(hdr, "GIF89a", 6) != 0)) {
+        error = Bad(L"GIF 文件头无效。");
+        return false;
+    }
+    std::uint8_t lsd[7];
+    if (!v.Bytes(6, lsd, 7)) {
+        error = Bad(L"GIF 文件不完整（逻辑屏幕描述符被截断）。");
+        return false;
+    }
+    out.width = static_cast<std::uint32_t>(lsd[0] | (static_cast<std::uint16_t>(lsd[1]) << 8));
+    out.height = static_cast<std::uint32_t>(lsd[2] | (static_cast<std::uint16_t>(lsd[3]) << 8));
+    if (out.width == 0 || out.height == 0) {
+        error = Bad(L"GIF 画布尺寸无效（宽或高为 0）。");
+        return false;
+    }
+    const std::uint8_t packed = lsd[4];
+    std::uint64_t pos = 13;
+    if (packed & 0x80) {
+        const std::uint64_t gctBytes = 3ull * (1ull << ((packed & 7) + 1));
+        if (gctBytes > fileSize - pos) {
+            error = Bad(L"GIF 文件不完整（全局调色板被截断）。");
+            return false;
+        }
+        pos += gctBytes;
+    }
+
+    bool hasGce = false;
+    std::uint32_t gceDelay = 0;
+    std::uint8_t gceDisposal = 0;
+    bool gceTransparent = false;
+    bool sawTrailer = false;
+
+    for (;;) {
+        std::uint8_t introducer = 0;
+        if (!v.U8(pos, introducer)) break; // 没有 trailer：截断
+        ++pos;
+        if (introducer == 0x3B) {
+            sawTrailer = true;
+            break;
+        }
+        if (introducer == 0x00) continue; // 容忍填充字节
+        if (introducer == 0x21) {
+            std::uint8_t label = 0;
+            if (!v.U8(pos, label)) break;
+            ++pos;
+            if (label == 0xF9) {
+                // 图形控制扩展：块大小必须为 4，随后是 terminator 0。
+                std::uint8_t block[5];
+                if (!v.Bytes(pos, block, 5) || block[0] != 4 || block[4] != 0) {
+                    error = Bad(L"GIF 图形控制扩展已损坏。");
+                    return false;
+                }
+                pos += 5;
+                const std::uint8_t gcePacked = block[1];
+                gceDisposal = static_cast<std::uint8_t>((gcePacked >> 2) & 0x07);
+                if (gceDisposal > 3) gceDisposal = 0; // 4..7 保留，按不处置处理
+                gceTransparent = (gcePacked & 0x01) != 0;
+                gceDelay = static_cast<std::uint32_t>(block[2] | (static_cast<std::uint16_t>(block[3]) << 8));
+                hasGce = true;
+            } else if (label == 0xFF) {
+                // 应用扩展：block size + 标识；NETSCAPE2.0/ANIMEXTS1.0 携带循环次数。
+                std::uint8_t n = 0;
+                if (!v.U8(pos, n)) break;
+                ++pos;
+                std::uint8_t app[11] = {};
+                const bool isApp = (n == 11 && v.Bytes(pos, app, 11));
+                if (n > fileSize - pos) break;
+                pos += n;
+                const bool netscape = isApp && (std::memcmp(app, "NETSCAPE2.0", 11) == 0 ||
+                                                std::memcmp(app, "ANIMEXTS1.0", 11) == 0);
+                // 应用扩展的子块序列。
+                for (;;) {
+                    std::uint8_t s = 0;
+                    if (!v.U8(pos, s)) {
+                        error = Bad(L"GIF 文件不完整（应用扩展被截断）。");
+                        return false;
+                    }
+                    ++pos;
+                    if (s == 0) break;
+                    if (s > fileSize - pos) {
+                        error = Bad(L"GIF 文件不完整（应用扩展被截断）。");
+                        return false;
+                    }
+                    if (netscape && s >= 3 && !out.hasLoop) {
+                        std::uint8_t d[3];
+                        if (v.Bytes(pos, d, 3) && d[0] == 1) {
+                            out.hasLoop = true;
+                            out.loopRaw = static_cast<std::uint32_t>(d[1] | (static_cast<std::uint16_t>(d[2]) << 8));
+                        }
+                    }
+                    pos += s;
+                }
+            } else {
+                if (!SkipGifSubBlocks(v, pos)) {
+                    error = Bad(L"GIF 文件不完整（扩展块被截断）。");
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (introducer == 0x2C) {
+            std::uint8_t d[9];
+            if (!v.Bytes(pos, d, 9)) {
+                error = Bad(L"GIF 文件不完整（图像描述符被截断）。");
+                return false;
+            }
+            pos += 9;
+            GifFrameInfo f;
+            f.left = static_cast<std::uint32_t>(d[0] | (static_cast<std::uint16_t>(d[1]) << 8));
+            f.top = static_cast<std::uint32_t>(d[2] | (static_cast<std::uint16_t>(d[3]) << 8));
+            f.width = static_cast<std::uint32_t>(d[4] | (static_cast<std::uint16_t>(d[5]) << 8));
+            f.height = static_cast<std::uint32_t>(d[6] | (static_cast<std::uint16_t>(d[7]) << 8));
+            if (f.width == 0 || f.height == 0) {
+                error = Bad(L"GIF 图像帧尺寸无效（宽或高为 0）。");
+                return false;
+            }
+            const std::uint8_t ipacked = d[8];
+            if (ipacked & 0x80) {
+                const std::uint64_t lctBytes = 3ull * (1ull << ((ipacked & 7) + 1));
+                if (lctBytes > fileSize - pos) {
+                    error = Bad(L"GIF 文件不完整（局部调色板被截断）。");
+                    return false;
+                }
+                pos += lctBytes;
+            }
+            std::uint8_t minCode = 0;
+            if (!v.U8(pos, minCode) || minCode < 2 || minCode > 11) {
+                error = Bad(L"GIF 图像数据缺少有效的 LZW 最小码长。");
+                return false;
+            }
+            ++pos;
+            if (!SkipGifSubBlocks(v, pos)) {
+                error = Bad(L"GIF 文件不完整（图像数据被截断）。");
+                return false;
+            }
+            f.delayCs = hasGce ? gceDelay : 0;
+            f.disposal = hasGce ? gceDisposal : 0;
+            f.transparent = hasGce && gceTransparent;
+            out.anyTransparent = out.anyTransparent || f.transparent;
+            out.frames.push_back(f);
+            hasGce = false;
+            gceDelay = 0;
+            gceDisposal = 0;
+            gceTransparent = false;
+            continue;
+        }
+        error = Bad(L"GIF 数据块结构无效。");
+        return false;
+    }
+    if (!sawTrailer) {
+        error = Bad(L"GIF 文件不完整（缺少结束标记 0x3B，或数据被截断）。");
+        return false;
+    }
+    if (out.frames.empty()) {
+        error = Bad(L"GIF 文件不包含任何图像帧。");
+        return false;
+    }
+    return true;
+}
+
+// ===========================================================================
+// WebP (RIFF)
+// ===========================================================================
+bool ParseWebp(const ReadAt& read, std::uint64_t fileSize, WebpInfo& out, ViewerError& error) {
+    out = WebpInfo{};
+    const View v{read, fileSize};
+    std::uint8_t hdr[12];
+    if (!v.Bytes(0, hdr, 12) || !IsFourCC(hdr, "RIFF") || !IsFourCC(hdr + 8, "WEBP")) {
+        error = Bad(L"WebP 文件头无效。");
+        return false;
+    }
+    std::uint32_t riffSize = 0;
+    v.U32LE(4, riffSize);
+    if (static_cast<std::uint64_t>(riffSize) + 8 > fileSize) {
+        error = Bad(L"WebP 文件不完整（RIFF 声明长度超出文件大小）。");
+        return false;
+    }
+    const std::uint64_t end = 8ull + riffSize;
+    if (end < 12) {
+        error = Bad(L"WebP 文件头已损坏。");
+        return false;
+    }
+
+    bool hasVP8X = false;
+    bool hasAnim = false;
+    bool hasAnmf = false;
+    bool sawBitstream = false;
+    std::uint64_t pos = 12;
+    while (pos + 8 <= end) {
+        std::uint8_t ch[8];
+        if (!v.Bytes(pos, ch, 8)) {
+            error = Bad(L"WebP 文件不完整（块头被截断）。");
+            return false;
+        }
+        std::uint32_t csize = 0;
+        v.U32LE(pos + 4, csize);
+        const std::uint64_t data = pos + 8;
+        if (csize > end - data) {
+            error = Bad(L"WebP 文件不完整（块数据超出文件范围）。");
+            return false;
+        }
+        if (IsFourCC(ch, "VP8X")) {
+            if (csize < 10) {
+                error = Bad(L"WebP VP8X 块已损坏。");
+                return false;
+            }
+            std::uint8_t d[10];
+            v.Bytes(data, d, 10);
+            hasVP8X = true;
+            out.hasAlphaFlag = (d[0] & 0x10) != 0;
+            std::uint32_t w24 = 0, h24 = 0;
+            v.U24LE(data + 4, w24);
+            v.U24LE(data + 7, h24);
+            out.canvasWidth = w24 + 1;
+            out.canvasHeight = h24 + 1;
+        } else if (IsFourCC(ch, "ANIM")) {
+            if (csize < 6) {
+                error = Bad(L"WebP ANIM 块已损坏。");
+                return false;
+            }
+            std::uint16_t loop = 0;
+            v.U16LE(data + 4, loop);
+            hasAnim = true;
+            out.loopRaw = loop;
+        } else if (IsFourCC(ch, "ANMF")) {
+            if (csize < 16) {
+                error = Bad(L"WebP ANMF 块已损坏。");
+                return false;
+            }
+            std::uint8_t d[16];
+            v.Bytes(data, d, 16);
+            if (!hasVP8X || out.canvasWidth == 0 || out.canvasHeight == 0) {
+                error = Bad(L"WebP ANMF 块出现在 VP8X 画布信息之前。");
+                return false;
+            }
+            std::uint32_t x = 0, y = 0, w = 0, h = 0, dur = 0;
+            v.U24LE(data + 0, x);
+            v.U24LE(data + 3, y);
+            v.U24LE(data + 6, w);
+            v.U24LE(data + 9, h);
+            v.U24LE(data + 12, dur);
+            WebpFrameInfo f;
+            f.x = x * 2;
+            f.y = y * 2;
+            f.width = w + 1;
+            f.height = h + 1;
+            f.durationMs = dur;
+            f.blend = (d[15] & 0x01) == 0;
+            f.disposeToBackground = (d[15] & 0x02) != 0;
+            f.dataOffset = data + 16;
+            f.dataSize = csize - 16;
+            if (f.x > out.canvasWidth || f.width > out.canvasWidth - f.x || f.y > out.canvasHeight ||
+                f.height > out.canvasHeight - f.y) {
+                error = Bad(L"WebP ANMF 帧矩形超出画布。");
+                return false;
+            }
+            // 校验帧数据由完整的子块组成，且至少包含 VP8/VP8L 码流。
+            {
+                std::uint64_t p = 0;
+                bool bitstream = false;
+                while (p + 8 <= f.dataSize) {
+                    std::uint8_t sub[8];
+                    if (!v.Bytes(f.dataOffset + p, sub, 8)) {
+                        error = Bad(L"WebP ANMF 帧数据被截断。");
+                        return false;
+                    }
+                    std::uint32_t ssize = 0;
+                    v.U32LE(f.dataOffset + p + 4, ssize);
+                    const std::uint64_t payload = p + 8;
+                    if (ssize > f.dataSize - payload) {
+                        error = Bad(L"WebP ANMF 帧数据子块越界。");
+                        return false;
+                    }
+                    if (IsFourCC(sub, "VP8 ") || IsFourCC(sub, "VP8L")) bitstream = true;
+                    p = payload + ssize + (ssize & 1u);
+                }
+                if (!bitstream) {
+                    error = Bad(L"WebP ANMF 帧缺少 VP8/VP8L 图像数据。");
+                    return false;
+                }
+            }
+            hasAnmf = true;
+            out.frames.push_back(f);
+        } else if (IsFourCC(ch, "VP8 ") || IsFourCC(ch, "VP8L")) {
+            sawBitstream = true;
+        }
+        pos = data + csize;
+        if (csize & 1u) {
+            if (pos < end) ++pos; // 奇数块后有 1 字节填充
+        }
+    }
+
+    if (hasAnmf || hasAnim) {
+        if (!hasVP8X) {
+            error = Bad(L"WebP 动画缺少 VP8X 画布信息。");
+            return false;
+        }
+        if (!hasAnim) {
+            error = Bad(L"WebP 动画缺少 ANIM 块。");
+            return false;
+        }
+        if (out.frames.empty()) {
+            error = Bad(L"WebP 动画不包含任何 ANMF 帧。");
+            return false;
+        }
+        out.animated = true;
+    } else if (!hasVP8X && !sawBitstream) {
+        error = Bad(L"WebP 文件不包含图像数据。");
+        return false;
+    }
+    return true;
+}
+
+// ===========================================================================
+// APNG (PNG chunks)
+// ===========================================================================
+namespace {
+
+struct PngChunkHead {
+    std::uint32_t len = 0;
+    std::uint8_t type[4] = {};
+    std::uint64_t dataOff = 0; // 数据起始（文件偏移）
+    std::uint64_t nextOff = 0; // 下一块起始
+};
+
+bool ReadPngChunk(const View& v, std::uint64_t pos, PngChunkHead& c) {
+    if (pos > v.size || v.size - pos < 8) return false;
+    std::uint8_t h[8];
+    if (!v.Bytes(pos, h, 8)) return false;
+    c.len = (static_cast<std::uint32_t>(h[0]) << 24) | (static_cast<std::uint32_t>(h[1]) << 16) |
+            (static_cast<std::uint32_t>(h[2]) << 8) | static_cast<std::uint32_t>(h[3]);
+    std::memcpy(c.type, h + 4, 4);
+    if (c.len > 0x7FFFFFFFu) return false;
+    c.dataOff = pos + 8;
+    const std::uint64_t total = static_cast<std::uint64_t>(c.len) + 12; // len+type+data+crc
+    if (total > v.size - pos) return false;
+    c.nextOff = pos + total;
+    return true;
+}
+
+bool PrefixTypeWanted(const std::uint8_t* type) {
+    return IsFourCC(type, "PLTE") || IsFourCC(type, "tRNS") || IsFourCC(type, "gAMA") ||
+           IsFourCC(type, "cHRM") || IsFourCC(type, "sRGB") || IsFourCC(type, "iCCP") ||
+           IsFourCC(type, "sBIT");
+}
+
+} // namespace
+
+bool ParsePngAnimation(const ReadAt& read, std::uint64_t fileSize, bool collectData, ApngInfo& out,
+                       ViewerError& error) {
+    out = ApngInfo{};
+    const View v{read, fileSize};
+    static const std::uint8_t kSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    std::uint8_t sig[8];
+    if (!v.Bytes(0, sig, 8) || std::memcmp(sig, kSig, 8) != 0) {
+        error = Bad(L"PNG 文件头无效。");
+        return false;
+    }
+
+    bool sawIhdr = false;
+    bool sawIdat = false;
+    bool sawIend = false;
+    bool firstFctlBeforeIdat = false;
+    bool anyFctl = false;
+    std::int64_t expectedSeq = 0;
+    std::uint32_t declaredFrames = 0;
+
+    std::uint64_t pos = 8;
+    for (;;) {
+        if (pos == fileSize) break; // 没有 IEND → 截断
+        PngChunkHead c;
+        if (!ReadPngChunk(v, pos, c)) {
+            error = Bad(L"PNG 文件不完整或已损坏（数据块越界）。");
+            return false;
+        }
+        const std::uint8_t* t = c.type;
+        if (IsFourCC(t, "IHDR")) {
+            if (sawIhdr || pos != 8 || c.len != 13) {
+                error = Bad(L"PNG IHDR 块无效。");
+                return false;
+            }
+            std::uint8_t d[13];
+            if (!v.Bytes(c.dataOff, d, 13)) {
+                error = Bad(L"PNG 文件不完整（IHDR 被截断）。");
+                return false;
+            }
+            out.ihdr.assign(d, d + 13);
+            out.canvasWidth = (static_cast<std::uint32_t>(d[0]) << 24) | (static_cast<std::uint32_t>(d[1]) << 16) |
+                              (static_cast<std::uint32_t>(d[2]) << 8) | static_cast<std::uint32_t>(d[3]);
+            out.canvasHeight = (static_cast<std::uint32_t>(d[4]) << 24) | (static_cast<std::uint32_t>(d[5]) << 16) |
+                               (static_cast<std::uint32_t>(d[6]) << 8) | static_cast<std::uint32_t>(d[7]);
+            if (out.canvasWidth == 0 || out.canvasHeight == 0) {
+                error = Bad(L"PNG 画布尺寸无效（宽或高为 0）。");
+                return false;
+            }
+            sawIhdr = true;
+        } else if (!sawIhdr) {
+            error = Bad(L"PNG 首个数据块不是 IHDR。");
+            return false;
+        } else if (IsFourCC(t, "acTL")) {
+            if (sawIdat || out.hasAcTL || c.len != 8) {
+                error = Bad(L"PNG acTL 块位置或长度无效。");
+                return false;
+            }
+            std::uint32_t d[2];
+            if (!v.U32BE(c.dataOff, d[0]) || !v.U32BE(c.dataOff + 4, d[1])) {
+                error = Bad(L"PNG 文件不完整（acTL 被截断）。");
+                return false;
+            }
+            out.hasAcTL = true;
+            declaredFrames = d[0];
+            out.numPlays = d[1];
+            if (declaredFrames == 0) {
+                error = Bad(L"APNG acTL 声明的帧数为 0。");
+                return false;
+            }
+        } else if (IsFourCC(t, "fcTL")) {
+            if (!out.hasAcTL) {
+                error = Bad(L"APNG fcTL 块出现在 acTL 之前。");
+                return false;
+            }
+            if (c.len != 26) {
+                error = Bad(L"APNG fcTL 块长度无效。");
+                return false;
+            }
+            std::uint8_t d[26];
+            if (!v.Bytes(c.dataOff, d, 26)) {
+                error = Bad(L"PNG 文件不完整（fcTL 被截断）。");
+                return false;
+            }
+            const auto be32 = [&](int off) {
+                return (static_cast<std::uint32_t>(d[off]) << 24) | (static_cast<std::uint32_t>(d[off + 1]) << 16) |
+                       (static_cast<std::uint32_t>(d[off + 2]) << 8) | static_cast<std::uint32_t>(d[off + 3]);
+            };
+            const auto be16 = [&](int off) {
+                return static_cast<std::uint32_t>(d[off] | (static_cast<std::uint16_t>(d[off + 1]) << 8));
+            };
+            const std::uint32_t seq = be32(0);
+            if (static_cast<std::int64_t>(seq) != expectedSeq) {
+                error = Bad(L"APNG fcTL/fdAT 序列号不连续。");
+                return false;
+            }
+            ++expectedSeq;
+            ApngFrameInfo f;
+            f.width = be32(4);
+            f.height = be32(8);
+            f.x = be32(12);
+            f.y = be32(16);
+            f.delayNum = be16(20);
+            f.delayDen = be16(22);
+            f.disposeOp = d[24];
+            f.blendOp = d[25];
+            if (f.width == 0 || f.height == 0 || f.disposeOp > 2 || f.blendOp > 1) {
+                error = Bad(L"APNG fcTL 帧参数无效。");
+                return false;
+            }
+            if (f.x > out.canvasWidth || f.width > out.canvasWidth - f.x || f.y > out.canvasHeight ||
+                f.height > out.canvasHeight - f.y) {
+                error = Bad(L"APNG 帧矩形超出画布。");
+                return false;
+            }
+            if (!sawIdat && !anyFctl) firstFctlBeforeIdat = true;
+            if (!sawIdat) f.isDefaultImage = true;
+            anyFctl = true;
+            out.frames.push_back(std::move(f));
+        } else if (IsFourCC(t, "IDAT")) {
+            if (!sawIdat) {
+                sawIdat = true;
+                if (out.hasAcTL && firstFctlBeforeIdat && !out.frames.empty()) {
+                    out.frames[0].isDefaultImage = true;
+                }
+            }
+            if (collectData && out.hasAcTL && firstFctlBeforeIdat && !out.frames.empty() &&
+                out.frames[0].isDefaultImage) {
+                const std::size_t old = out.frames[0].data.size();
+                if (c.len > 0x7FFFFFFFu - old) {
+                    error = Bad(L"APNG 帧数据过大。");
+                    return false;
+                }
+                out.frames[0].data.resize(old + c.len);
+                if (c.len > 0 && !v.Bytes(c.dataOff, out.frames[0].data.data() + old, c.len)) {
+                    error = Bad(L"PNG 文件不完整（IDAT 被截断）。");
+                    return false;
+                }
+            }
+        } else if (IsFourCC(t, "fdAT")) {
+            if (!out.hasAcTL || !sawIdat) {
+                error = Bad(L"APNG fdAT 块位置无效（缺少 acTL 或 IDAT）。");
+                return false;
+            }
+            if (c.len < 4 || out.frames.empty()) {
+                error = Bad(L"APNG fdAT 块无效（缺少序列号或对应的 fcTL）。");
+                return false;
+            }
+            std::uint32_t seq = 0;
+            if (!v.U32BE(c.dataOff, seq)) {
+                error = Bad(L"PNG 文件不完整（fdAT 被截断）。");
+                return false;
+            }
+            if (static_cast<std::int64_t>(seq) != expectedSeq) {
+                error = Bad(L"APNG fcTL/fdAT 序列号不连续。");
+                return false;
+            }
+            ++expectedSeq;
+            if (collectData) {
+                auto& data = out.frames.back().data;
+                const std::size_t add = c.len - 4;
+                const std::size_t old = data.size();
+                if (add > 0x7FFFFFFFu - old) {
+                    error = Bad(L"APNG 帧数据过大。");
+                    return false;
+                }
+                data.resize(old + add);
+                if (add > 0 && !v.Bytes(c.dataOff + 4, data.data() + old, add)) {
+                    error = Bad(L"PNG 文件不完整（fdAT 被截断）。");
+                    return false;
+                }
+            }
+        } else if (IsFourCC(t, "IEND")) {
+            if (c.len != 0) {
+                error = Bad(L"PNG IEND 块长度无效。");
+                return false;
+            }
+            sawIend = true;
+            break;
+        } else if (!sawIdat && PrefixTypeWanted(t)) {
+            if (IsFourCC(t, "tRNS")) out.hasTrns = true;
+            const std::size_t whole = static_cast<std::size_t>(c.len) + 12;
+            std::vector<std::uint8_t> raw(whole);
+            if (!v.Bytes(pos, raw.data(), whole)) {
+                error = Bad(L"PNG 文件不完整（辅助块被截断）。");
+                return false;
+            }
+            out.prefixChunks.push_back(std::move(raw));
+        }
+        pos = c.nextOff;
+    }
+
+    if (!sawIhdr) {
+        error = Bad(L"PNG 缺少 IHDR 块。");
+        return false;
+    }
+    if (!sawIend) {
+        error = Bad(L"PNG 文件不完整或已损坏（缺少完整的 IEND 数据块）。");
+        return false;
+    }
+    if (!out.hasAcTL) return true; // 普通 PNG
+
+    if (!anyFctl || out.frames.empty()) {
+        error = Bad(L"APNG 声明了 acTL 但没有 fcTL 帧。");
+        return false;
+    }
+    if (declaredFrames != out.frames.size()) {
+        error = Bad(L"APNG 的 acTL 声明帧数与实际 fcTL 帧数不一致。");
+        return false;
+    }
+    out.defaultImageParticipates = firstFctlBeforeIdat;
+    if (firstFctlBeforeIdat) {
+        const ApngFrameInfo& f0 = out.frames[0];
+        if (!f0.isDefaultImage || f0.width != out.canvasWidth || f0.height != out.canvasHeight || f0.x != 0 ||
+            f0.y != 0) {
+            error = Bad(L"APNG 默认图参与动画时，首帧必须覆盖整个画布。");
+            return false;
+        }
+    }
+    if (collectData) {
+        for (std::size_t i = 0; i < out.frames.size(); ++i) {
+            if (out.frames[i].data.empty()) {
+                error = Bad(L"APNG 第 " + Number(i) + L" 帧缺少图像数据。");
+                return false;
+            }
+        }
+    }
+    out.animated = true;
+    return true;
+}
+
+} // namespace shijing::imaging::detail
 
 namespace shijing::imaging {
 namespace {
@@ -1004,7 +1674,350 @@ FastResult TryScaledDecode(IWICImagingFactory* factory, IWICBitmapFrameDecode* f
     return FastResult::Ok;
 }
 
+// ---- 动画逐帧合成（GIF / 动画 WebP / APNG）------------------------------
+
+// 预乘 BGRA 的 source-over 合成：out = src + dst * (1 - src.a)。
+inline void BlendPremulOver(std::uint8_t* dst, const std::uint8_t* src) {
+    const std::uint32_t a = src[3];
+    if (a == 255) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = 255;
+        return;
+    }
+    if (a == 0) return;
+    const std::uint32_t inv = 255 - a;
+    for (int c = 0; c < 3; ++c) {
+        const std::uint32_t v = src[c] + (static_cast<std::uint32_t>(dst[c]) * inv + 127) / 255;
+        dst[c] = static_cast<std::uint8_t>(v > 255 ? 255 : v);
+    }
+    const std::uint32_t outA = a + (static_cast<std::uint32_t>(dst[3]) * inv + 127) / 255;
+    dst[3] = static_cast<std::uint8_t>(outA > 255 ? 255 : outA);
+}
+
+void ClearCanvasRect(std::vector<std::uint8_t>& canvas, std::uint32_t cw, std::uint32_t ch, std::uint32_t x,
+                     std::uint32_t y, std::uint32_t w, std::uint32_t h) {
+    if (x >= cw || y >= ch) return;
+    const std::uint32_t ww = std::min(w, cw - x);
+    const std::uint32_t hh = std::min(h, ch - y);
+    for (std::uint32_t row = 0; row < hh; ++row) {
+        std::memset(canvas.data() + (static_cast<std::size_t>(y + row) * cw + x) * 4, 0,
+                    static_cast<std::size_t>(ww) * 4);
+    }
+}
+
+// 把 src（sw x sh，预乘 BGRA）放到画布 (x,y)。blend=true 为 source-over，false 为替换（含 alpha）。
+void DrawPremulRect(std::vector<std::uint8_t>& canvas, std::uint32_t cw, std::uint32_t ch,
+                    const std::uint8_t* src, std::uint32_t sw, std::uint32_t sh, std::uint32_t x, std::uint32_t y,
+                    bool blend) {
+    if (x >= cw || y >= ch) return;
+    const std::uint32_t ww = std::min(sw, cw - x);
+    const std::uint32_t hh = std::min(sh, ch - y);
+    for (std::uint32_t row = 0; row < hh; ++row) {
+        std::uint8_t* d = canvas.data() + (static_cast<std::size_t>(y + row) * cw + x) * 4;
+        const std::uint8_t* s = src + static_cast<std::size_t>(row) * sw * 4;
+        if (!blend) {
+            std::memcpy(d, s, static_cast<std::size_t>(ww) * 4);
+        } else {
+            for (std::uint32_t col = 0; col < ww; ++col) BlendPremulOver(d + col * 4, s + col * 4);
+        }
+    }
+}
+
+bool HasNonOpaquePixel(const std::vector<std::uint8_t>& pixels) {
+    const std::size_t n = pixels.size() / 4;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (pixels[i * 4 + 3] != 255) return true;
+    }
+    return false;
+}
+
+ViewerError AnimationTooLarge(std::uint32_t w, std::uint32_t h) {
+    return MakeError(ViewerError::Code::TooLarge, L"动画画布过大",
+                     L"动画画布 " + std::to_wstring(w) + L" × " + std::to_wstring(h) +
+                         L" 像素超出可安全合成的上限。");
+}
+
+// 任意 WIC 源 → 预乘 BGRA 像素（子块/单帧解码）。
+HRESULT WicSourceToBgra(IWICImagingFactory* factory, IWICBitmapSource* source,
+                        std::vector<std::uint8_t>& pixels, std::uint32_t& w, std::uint32_t& h) {
+    UINT fw = 0, fh = 0;
+    HRESULT hr = source->GetSize(&fw, &fh);
+    if (FAILED(hr)) return hr;
+    if (fw == 0 || fh == 0 || fw > kMaxSourceDimension || fh > kMaxSourceDimension) return E_INVALIDARG;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(fw) * fh * 4;
+    if (bytes > 0xFFFFFFF0ull) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+    ComPtr<IWICFormatConverter> converter;
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr) || !converter) return FAILED(hr) ? hr : E_FAIL;
+    hr = converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                               WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) return hr;
+    pixels.resize(static_cast<std::size_t>(bytes));
+    hr = converter->CopyPixels(nullptr, fw * 4, static_cast<UINT>(bytes), pixels.data());
+    if (FAILED(hr)) {
+        pixels.clear();
+        return hr;
+    }
+    w = fw;
+    h = fh;
+    return S_OK;
+}
+
+// 解码内存中的完整图像（APNG 重建帧 PNG / WebP 独立帧）→ 预乘 BGRA。data 为可写缓冲（WIC 流不复制）。
+HRESULT DecodeMemoryImageToBgra(IWICImagingFactory* factory, std::vector<std::uint8_t>& data,
+                                std::vector<std::uint8_t>& pixels, std::uint32_t& w, std::uint32_t& h) {
+    if (data.empty() || data.size() > 0xFFFFFFFFull) return E_INVALIDARG;
+    ComPtr<IWICStream> stream;
+    HRESULT hr = factory->CreateStream(&stream);
+    if (FAILED(hr) || !stream) return FAILED(hr) ? hr : E_FAIL;
+    hr = stream->InitializeFromMemory(data.data(), static_cast<DWORD>(data.size()));
+    if (FAILED(hr)) return hr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr) || !decoder) return FAILED(hr) ? hr : E_FAIL;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr) || !frame) return FAILED(hr) ? hr : E_FAIL;
+    return WicSourceToBgra(factory, frame.Get(), pixels, w, h);
+}
+
+std::uint32_t Crc32Update(std::uint32_t crc, const std::uint8_t* data, std::size_t n) {
+    static const std::uint32_t* table = [] {
+        static std::uint32_t t[256];
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    crc = ~crc;
+    for (std::size_t i = 0; i < n; ++i) crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return ~crc;
+}
+
+void AppendPngChunk(std::vector<std::uint8_t>& out, const char* type, const std::uint8_t* data,
+                    std::size_t n) {
+    const std::size_t start = out.size();
+    out.resize(start + 12 + n);
+    std::uint8_t* p = out.data() + start;
+    p[0] = static_cast<std::uint8_t>(n >> 24);
+    p[1] = static_cast<std::uint8_t>(n >> 16);
+    p[2] = static_cast<std::uint8_t>(n >> 8);
+    p[3] = static_cast<std::uint8_t>(n);
+    std::memcpy(p + 4, type, 4);
+    if (n > 0) std::memcpy(p + 8, data, n);
+    const std::uint32_t crc = Crc32Update(0, p + 4, 4 + n);
+    p[8 + n] = static_cast<std::uint8_t>(crc >> 24);
+    p[9 + n] = static_cast<std::uint8_t>(crc >> 16);
+    p[10 + n] = static_cast<std::uint8_t>(crc >> 8);
+    p[11 + n] = static_cast<std::uint8_t>(crc);
+}
+
+// 用 APNG 的 IHDR 字段、IDAT 前辅助块（PLTE/tRNS/色彩块）与帧压缩数据拼出独立 PNG 字节流。
+std::vector<std::uint8_t> BuildApngFramePng(const detail::ApngInfo& apng,
+                                            const detail::ApngFrameInfo& frame) {
+    std::vector<std::uint8_t> out;
+    out.reserve(8 + 25 + frame.data.size() + 256);
+    static const std::uint8_t kSig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    out.insert(out.end(), kSig, kSig + 8);
+    std::uint8_t ihdr[13] = {};
+    if (apng.ihdr.size() == 13) std::memcpy(ihdr, apng.ihdr.data(), 13);
+    ihdr[0] = static_cast<std::uint8_t>(frame.width >> 24);
+    ihdr[1] = static_cast<std::uint8_t>(frame.width >> 16);
+    ihdr[2] = static_cast<std::uint8_t>(frame.width >> 8);
+    ihdr[3] = static_cast<std::uint8_t>(frame.width);
+    ihdr[4] = static_cast<std::uint8_t>(frame.height >> 24);
+    ihdr[5] = static_cast<std::uint8_t>(frame.height >> 16);
+    ihdr[6] = static_cast<std::uint8_t>(frame.height >> 8);
+    ihdr[7] = static_cast<std::uint8_t>(frame.height);
+    AppendPngChunk(out, "IHDR", ihdr, 13);
+    for (const auto& chunk : apng.prefixChunks) out.insert(out.end(), chunk.begin(), chunk.end());
+    constexpr std::size_t kIdatChunk = 1u << 20;
+    std::size_t off = 0;
+    while (off < frame.data.size()) {
+        const std::size_t n = std::min(kIdatChunk, frame.data.size() - off);
+        AppendPngChunk(out, "IDAT", frame.data.data() + off, n);
+        off += n;
+    }
+    AppendPngChunk(out, "IEND", nullptr, 0);
+    return out;
+}
+
+// GIF：WIC 逐帧子矩形解码 + 预乘画布合成。disposal：0/1 保留，2 清为透明，3 恢复绘制前画面。
+HRESULT ComposeGifFrame(IWICImagingFactory* factory, IWICBitmapDecoder* decoder, const detail::GifInfo& gif,
+                        std::uint32_t target, std::vector<std::uint8_t>& out,
+                        const std::atomic<bool>* cancel) {
+    if (!factory || !decoder) return E_FAIL;
+    const std::uint32_t cw = gif.width, ch = gif.height;
+    std::vector<std::uint8_t> canvas(static_cast<std::size_t>(cw) * ch * 4, 0);
+    std::vector<std::uint8_t> saved;
+    bool savedValid = false;
+    for (std::uint32_t i = 0; i <= target; ++i) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+        const detail::GifFrameInfo& f = gif.frames[i];
+        if (i > 0) {
+            const detail::GifFrameInfo& prev = gif.frames[i - 1];
+            if (prev.disposal == 2) {
+                ClearCanvasRect(canvas, cw, ch, prev.left, prev.top, prev.width, prev.height);
+            } else if (prev.disposal == 3 && savedValid) {
+                canvas = saved;
+            }
+        }
+        if (f.disposal == 3) {
+            saved = canvas;
+            savedValid = true;
+        }
+        ComPtr<IWICBitmapFrameDecode> frame;
+        HRESULT hr = decoder->GetFrame(i, &frame);
+        if (FAILED(hr) || !frame) return FAILED(hr) ? hr : E_FAIL;
+        std::vector<std::uint8_t> src;
+        std::uint32_t sw = 0, sh = 0;
+        hr = WicSourceToBgra(factory, frame.Get(), src, sw, sh);
+        if (FAILED(hr)) return hr;
+        if (sw != f.width || sh != f.height) return E_FAIL; // 描述符与解码器尺寸不一致：拒绝猜测
+        DrawPremulRect(canvas, cw, ch, src.data(), sw, sh, f.left, f.top, /*blend=*/true);
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+    }
+    out = std::move(canvas);
+    return S_OK;
+}
+
+// WebP：把 ANMF 内的 ALPH/VP8/VP8L 子块重新包成独立 RIFF/WEBP 交给 WIC 解码，再按规范合成。
+HRESULT ComposeWebpFrame(IWICImagingFactory* factory, const FileHandle& file, const detail::WebpInfo& webp,
+                         std::uint32_t target, std::vector<std::uint8_t>& out,
+                         const std::atomic<bool>* cancel) {
+    const std::uint32_t cw = webp.canvasWidth, ch = webp.canvasHeight;
+    std::vector<std::uint8_t> canvas(static_cast<std::size_t>(cw) * ch * 4, 0);
+    std::vector<std::uint8_t> riff;
+    for (std::uint32_t i = 0; i <= target; ++i) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+        const detail::WebpFrameInfo& f = webp.frames[i];
+        if (i > 0) {
+            const detail::WebpFrameInfo& prev = webp.frames[i - 1];
+            if (prev.disposeToBackground) {
+                ClearCanvasRect(canvas, cw, ch, prev.x, prev.y, prev.width, prev.height);
+            }
+        }
+        if (f.dataSize == 0 || f.dataSize > 0x7FFFFFFFull) return E_FAIL;
+        std::vector<std::uint8_t> payload(static_cast<std::size_t>(f.dataSize));
+        if (!file.ReadExact(f.dataOffset, payload.data(), payload.size())) return E_FAIL;
+        riff.resize(12 + payload.size());
+        std::memcpy(riff.data(), "RIFF", 4);
+        const std::uint32_t riffSize = static_cast<std::uint32_t>(4 + payload.size());
+        riff[4] = static_cast<std::uint8_t>(riffSize);
+        riff[5] = static_cast<std::uint8_t>(riffSize >> 8);
+        riff[6] = static_cast<std::uint8_t>(riffSize >> 16);
+        riff[7] = static_cast<std::uint8_t>(riffSize >> 24);
+        std::memcpy(riff.data() + 8, "WEBP", 4);
+        std::memcpy(riff.data() + 12, payload.data(), payload.size());
+        std::vector<std::uint8_t> src;
+        std::uint32_t sw = 0, sh = 0;
+        HRESULT hr = DecodeMemoryImageToBgra(factory, riff, src, sw, sh);
+        if (FAILED(hr)) return hr;
+        if (sw != f.width || sh != f.height) return E_FAIL;
+        DrawPremulRect(canvas, cw, ch, src.data(), sw, sh, f.x, f.y, /*blend=*/f.blend);
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+    }
+    out = std::move(canvas);
+    return S_OK;
+}
+
+// APNG：每帧重建独立 PNG 交给 WIC 解码，再按 dispose_op/blend_op 合成。
+HRESULT ComposeApngFrame(IWICImagingFactory* factory, const detail::ApngInfo& apng, std::uint32_t target,
+                         std::vector<std::uint8_t>& out, const std::atomic<bool>* cancel) {
+    const std::uint32_t cw = apng.canvasWidth, ch = apng.canvasHeight;
+    std::vector<std::uint8_t> canvas(static_cast<std::size_t>(cw) * ch * 4, 0);
+    std::vector<std::uint8_t> saved;
+    bool savedValid = false;
+    for (std::uint32_t i = 0; i <= target; ++i) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+        const detail::ApngFrameInfo& f = apng.frames[i];
+        if (i > 0) {
+            const detail::ApngFrameInfo& prev = apng.frames[i - 1];
+            if (prev.disposeOp == 1) {
+                ClearCanvasRect(canvas, cw, ch, prev.x, prev.y, prev.width, prev.height);
+            } else if (prev.disposeOp == 2 && savedValid) {
+                canvas = saved;
+            }
+        }
+        if (f.disposeOp == 2) {
+            saved = canvas;
+            savedValid = true;
+        }
+        std::vector<std::uint8_t> png = BuildApngFramePng(apng, f);
+        std::vector<std::uint8_t> src;
+        std::uint32_t sw = 0, sh = 0;
+        HRESULT hr = DecodeMemoryImageToBgra(factory, png, src, sw, sh);
+        if (FAILED(hr)) return hr;
+        if (sw != f.width || sh != f.height) return E_FAIL;
+        // 首帧（无论是否来自默认图）规范要求按 SOURCE 处理。
+        const bool blend = !(i == 0 || f.blendOp == 0);
+        DrawPremulRect(canvas, cw, ch, src.data(), sw, sh, f.x, f.y, blend);
+        if (cancel && cancel->load(std::memory_order_relaxed)) return E_ABORT;
+    }
+    out = std::move(canvas);
+    return S_OK;
+}
+
+// 把已合成的预乘画布（原始方向 rawW x rawH）按方向 → 缩放输出到 outPixels。
+HRESULT FinishCanvasFrame(IWICImagingFactory* factory, const std::vector<std::uint8_t>& canvas,
+                          std::uint32_t rawW, std::uint32_t rawH, int orientation, bool hasAlpha,
+                          std::uint32_t outW, std::uint32_t outH, std::uint32_t outStride,
+                          std::uint8_t* outPixels) {
+    if (orientation == 1 && outW == rawW && outH == rawH) {
+        if (outStride == rawW * 4) {
+            std::memcpy(outPixels, canvas.data(), static_cast<std::size_t>(rawW) * rawH * 4);
+        } else {
+            for (std::uint32_t row = 0; row < rawH; ++row) {
+                std::memcpy(outPixels + static_cast<std::size_t>(row) * outStride,
+                            canvas.data() + static_cast<std::size_t>(row) * rawW * 4,
+                            static_cast<std::size_t>(rawW) * 4);
+            }
+        }
+        return S_OK;
+    }
+    ComPtr<IWICBitmap> bitmap;
+    HRESULT hr = factory->CreateBitmapFromMemory(rawW, rawH, GUID_WICPixelFormat32bppPBGRA, rawW * 4,
+                                                  static_cast<UINT>(canvas.size()),
+                                                  const_cast<BYTE*>(canvas.data()), &bitmap);
+    if (FAILED(hr) || !bitmap) return FAILED(hr) ? hr : E_FAIL;
+    ComPtr<IWICBitmapSource> current = bitmap;
+    if (orientation != 1) {
+        ComPtr<IWICBitmapSource> oriented;
+        if (!ApplyOrientation(factory, current.Get(), orientation, oriented)) return E_FAIL;
+        current = oriented;
+    }
+    UINT curW = 0, curH = 0;
+    hr = current->GetSize(&curW, &curH);
+    if (FAILED(hr)) return hr;
+    if (curW != outW || curH != outH) {
+        ComPtr<IWICBitmapScaler> scaler;
+        hr = factory->CreateBitmapScaler(&scaler);
+        if (FAILED(hr) || !scaler) return FAILED(hr) ? hr : E_FAIL;
+        // 预乘画布用线性插值，保持 RGB<=A；无 alpha 的动画才用三次插值。
+        const WICBitmapInterpolationMode mode =
+            hasAlpha ? WICBitmapInterpolationModeLinear : WICBitmapInterpolationModeHighQualityCubic;
+        hr = scaler->Initialize(current.Get(), outW, outH, mode);
+        if (FAILED(hr)) hr = scaler->Initialize(current.Get(), outW, outH, WICBitmapInterpolationModeFant);
+        if (FAILED(hr)) return hr;
+        current = scaler;
+    }
+    const UINT bufferSize = static_cast<UINT>(static_cast<std::uint64_t>(outStride) * outH);
+    return current->CopyPixels(nullptr, outStride, bufferSize, outPixels);
+}
+
 // ---- 头部读取 -------------------------------------------------------------
+
+struct AnimationParse {
+    enum class Kind { None, Gif, Webp, Apng };
+    Kind kind = Kind::None;
+    detail::GifInfo gif;
+    detail::WebpInfo webp;
+    detail::ApngInfo apng;
+};
 
 struct HeaderInfo {
     ImageFormat format = ImageFormat::Unknown;
@@ -1015,8 +2028,65 @@ struct HeaderInfo {
     int orientation = 1;
     bool hasAlpha = false;
     ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
+    AnimationParse anim;
+    std::uint32_t frameCount = 1;   // 可播放帧数（GIF/WebP/APNG）；其它格式恒为 1
+    bool animated = false;          // frameCount > 1
 };
+
+std::uint32_t NormalizedDurationMs(std::uint32_t ms) { return ms == 0 ? 100u : ms; }
+
+std::uint32_t ApngFrameDurationMs(const detail::ApngFrameInfo& f) {
+    const std::uint32_t den = f.delayDen == 0 ? 100u : f.delayDen;
+    const std::uint64_t ms = (static_cast<std::uint64_t>(f.delayNum) * 1000u + den / 2) / den;
+    return NormalizedDurationMs(static_cast<std::uint32_t>(std::min<std::uint64_t>(ms, 0xFFFFFFFFull)));
+}
+
+// 统一时间表：每帧时长（已归一）、总播放次数（0=无限）、默认图是否参与动画。
+struct AnimationSchedule {
+    std::vector<std::uint32_t> durationsMs;
+    std::uint32_t loopCount = 0;
+    bool defaultImageParticipates = true;
+};
+
+AnimationSchedule MakeSchedule(const HeaderInfo& hi) {
+    AnimationSchedule s;
+    switch (hi.anim.kind) {
+        case AnimationParse::Kind::Gif:
+            s.defaultImageParticipates = true;
+            if (hi.anim.gif.frames.size() <= 1) {
+                s.durationsMs.push_back(0);
+                break;
+            }
+            for (const auto& f : hi.anim.gif.frames) s.durationsMs.push_back(NormalizedDurationMs(f.delayCs * 10u));
+            // 无 NETSCAPE 扩展：只播一次；loopRaw=0：无限；否则总播放次数 = loopRaw + 1。
+            s.loopCount = hi.anim.gif.hasLoop ? (hi.anim.gif.loopRaw == 0 ? 0 : hi.anim.gif.loopRaw + 1) : 1;
+            break;
+        case AnimationParse::Kind::Webp:
+            s.defaultImageParticipates = true;
+            if (hi.anim.webp.frames.size() <= 1) {
+                s.durationsMs.push_back(0);
+                break;
+            }
+            for (const auto& f : hi.anim.webp.frames) s.durationsMs.push_back(NormalizedDurationMs(f.durationMs));
+            s.loopCount = hi.anim.webp.loopRaw == 0 ? 0 : hi.anim.webp.loopRaw + 1;
+            break;
+        case AnimationParse::Kind::Apng:
+            s.defaultImageParticipates = hi.anim.apng.defaultImageParticipates;
+            if (hi.anim.apng.frames.size() <= 1) {
+                s.durationsMs.push_back(0);
+                break;
+            }
+            for (const auto& f : hi.anim.apng.frames) s.durationsMs.push_back(ApngFrameDurationMs(f));
+            s.loopCount = hi.anim.apng.numPlays;
+            break;
+        default:
+            s.durationsMs.push_back(0);
+            break;
+    }
+    return s;
+}
 
 bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi, ViewerError& err) {
     FileHandle file;
@@ -1051,16 +2121,18 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
 
     hi = HeaderInfo{};
     hi.format = format;
+    const detail::ReadAt readAt = [&file](std::uint64_t offset, void* dst, std::size_t bytes) {
+        return file.ReadExact(offset, dst, bytes);
+    };
     int fallbackOrientation = 0;
     bool pngHasAlpha = false;
 
-    // 先做容器级完整性校验，并顺手取得自研 EXIF 方向作为 WIC 元数据查询的后备。
+    // 先做容器级完整性校验 / 动画帧表解析，并顺手取得自研 EXIF 方向作为 WIC 元数据查询的后备。
     if (format == ImageFormat::Png) {
         PngInfo pi;
         InspectPng(file, fileSize, pi);
         if (!pi.valid) {
-            err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败",
-                            L"PNG 文件头已损坏，无法解码。");
+            err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败", L"PNG 文件头已损坏，无法解码。");
             return false;
         }
         if (validateContainer && !pi.complete) {
@@ -1070,6 +2142,16 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
         }
         fallbackOrientation = pi.exifOrientation;
         pngHasAlpha = pi.HasAlpha();
+        detail::ApngInfo apng;
+        ViewerError apngErr;
+        if (!detail::ParsePngAnimation(readAt, fileSize, /*collectData=*/validateContainer, apng, apngErr)) {
+            err = std::move(apngErr);
+            return false;
+        }
+        if (apng.animated) {
+            hi.anim.kind = AnimationParse::Kind::Apng;
+            hi.anim.apng = std::move(apng);
+        }
     } else if (format == ImageFormat::Jpeg) {
         const JpegScan scan = ScanJpeg(file, fileSize, validateContainer);
         if (!scan.ok || (validateContainer && !scan.hasEoi)) {
@@ -1082,11 +2164,33 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
         fallbackOrientation = scan.orientation;
     } else if (format == ImageFormat::Tiff) {
         fallbackOrientation = ReadTiffOrientation(file, fileSize);
+    } else if (format == ImageFormat::Gif) {
+        ViewerError gifErr;
+        if (!detail::ParseGif(readAt, fileSize, hi.anim.gif, gifErr)) {
+            err = std::move(gifErr);
+            return false;
+        }
+        hi.anim.kind = AnimationParse::Kind::Gif;
+        fallbackOrientation = 1; // GIF 无 EXIF 方向
     } else if (format == ImageFormat::WebP) {
         fallbackOrientation = ReadWebpOrientation(file, fileSize);
+        ViewerError webpErr;
+        if (!detail::ParseWebp(readAt, fileSize, hi.anim.webp, webpErr)) {
+            err = std::move(webpErr);
+            return false;
+        }
+        if (hi.anim.webp.animated) hi.anim.kind = AnimationParse::Kind::Webp;
     }
 
-    // WIC：工厂、流、解码器、frame 0。
+    switch (hi.anim.kind) {
+        case AnimationParse::Kind::Gif: hi.frameCount = static_cast<std::uint32_t>(hi.anim.gif.frames.size()); break;
+        case AnimationParse::Kind::Webp: hi.frameCount = static_cast<std::uint32_t>(hi.anim.webp.frames.size()); break;
+        case AnimationParse::Kind::Apng: hi.frameCount = static_cast<std::uint32_t>(hi.anim.apng.frames.size()); break;
+        default: hi.frameCount = 1; break;
+    }
+    hi.animated = hi.anim.kind != AnimationParse::Kind::None && hi.frameCount > 1;
+
+    // WIC 工厂。
     ComPtr<IWICImagingFactory> factory;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&factory));
@@ -1094,6 +2198,33 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
         err = ErrorFromHr(hr, format);
         return false;
     }
+
+    // 动画 WebP：画布/方向/alpha 全部来自容器解析，不依赖 WIC 对动画容器的多帧支持；
+    // 逐帧像素由 ANMF 子码流单独交给 WIC 静态 WebP 解码器。
+    if (hi.anim.kind == AnimationParse::Kind::Webp) {
+        const detail::WebpInfo& w = hi.anim.webp;
+        if (w.canvasWidth == 0 || w.canvasHeight == 0) {
+            err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败", L"WebP 动画画布尺寸无效。");
+            return false;
+        }
+        if (w.canvasWidth > kMaxSourceDimension || w.canvasHeight > kMaxSourceDimension) {
+            err = MakeError(ViewerError::Code::TooLarge, L"图片过大",
+                            L"图片尺寸超出可安全处理的上限（" + std::to_wstring(w.canvasWidth) + L" × " +
+                                std::to_wstring(w.canvasHeight) + L" 像素）。");
+            return false;
+        }
+        const int orientation = (fallbackOrientation >= 1 && fallbackOrientation <= 8) ? fallbackOrientation : 1;
+        hi.rawWidth = w.canvasWidth;
+        hi.rawHeight = w.canvasHeight;
+        hi.orientation = orientation;
+        hi.sourceWidth = orientation >= 5 ? hi.rawHeight : hi.rawWidth;
+        hi.sourceHeight = orientation >= 5 ? hi.rawWidth : hi.rawHeight;
+        hi.hasAlpha = true; // 画布从透明开始；缩小时保守使用预乘线性插值
+        hi.factory = factory;
+        return true;
+    }
+
+    // WIC：流、解码器、frame 0。
     ComPtr<IWICStream> stream;
     hr = factory->CreateStream(&stream);
     if (FAILED(hr) || !stream) {
@@ -1124,9 +2255,19 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
         err = ErrorFromHr(hr, format);
         return false;
     }
+    if (hi.anim.kind == AnimationParse::Kind::Gif) {
+        // WIC 的 GIF frame 0 是首帧子矩形；画布尺寸来自逻辑屏幕描述符。
+        rawW = hi.anim.gif.width;
+        rawH = hi.anim.gif.height;
+        UINT wicFrames = 0;
+        if (SUCCEEDED(decoder->GetFrameCount(&wicFrames)) && wicFrames < hi.frameCount) {
+            err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败",
+                            L"GIF 帧表与系统解码器不一致，无法逐帧解码。");
+            return false;
+        }
+    }
     if (rawW == 0 || rawH == 0) {
-        err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败",
-                        L"图片尺寸无效（宽或高为 0）。");
+        err = MakeError(ViewerError::Code::DecodeFailed, L"图片解码失败", L"图片尺寸无效（宽或高为 0）。");
         return false;
     }
     if (rawW > kMaxSourceDimension || rawH > kMaxSourceDimension) {
@@ -1146,7 +2287,9 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
     if (format == ImageFormat::Jpeg) {
         hasAlpha = false; // JPEG 没有 alpha，位图透明通道由 PBGRA 转换补 255
     } else if (format == ImageFormat::Png) {
-        hasAlpha = pngHasAlpha || PixelFormatHasAlpha(pixelFormat);
+        hasAlpha = pngHasAlpha || PixelFormatHasAlpha(pixelFormat) || hi.anim.kind == AnimationParse::Kind::Apng;
+    } else if (format == ImageFormat::Gif) {
+        hasAlpha = hi.anim.gif.anyTransparent || hi.anim.gif.frames.size() > 1;
     } else {
         hasAlpha = PixelFormatHasAlpha(pixelFormat);
     }
@@ -1164,9 +2307,11 @@ bool ReadHeader(const std::wstring& path, bool validateContainer, HeaderInfo& hi
     }
     hi.hasAlpha = hasAlpha;
     hi.factory = factory;
+    hi.decoder = decoder;
     hi.frame = frame;
     return true;
 }
+
 
 // ---- 输出尺寸规划 ---------------------------------------------------------
 
@@ -1322,7 +2467,40 @@ bool readMetadata(const std::wstring& path, ImageMetadata& out, ViewerError* err
     out.orientation = hi.orientation;
     out.hasAlpha = hi.hasAlpha;
     out.limitedPreview = false;
+    out.animated = hi.animated;
+    out.frameCount = hi.anim.kind == AnimationParse::Kind::None ? 1 : hi.frameCount;
+    out.frameIndex = 0;
+    if (hi.animated) {
+        const AnimationSchedule s = MakeSchedule(hi);
+        out.frameDurationMs = s.durationsMs.empty() ? 0 : s.durationsMs[0];
+    }
     return true;
+}
+
+AnimationInfo probeAnimation(const std::wstring& path, ViewerError* error) {
+    if (error) *error = ViewerError{};
+    AnimationInfo info;
+    HeaderInfo hi;
+    ViewerError err;
+    if (!ReadHeader(path, false, hi, err)) {
+        if (error) *error = std::move(err);
+        info.isAnimated = false;
+        info.frameCount = 0;
+        return info;
+    }
+    const AnimationSchedule s = MakeSchedule(hi);
+    info.format = hi.format;
+    info.isAnimated = hi.animated;
+    info.frameCount = hi.anim.kind == AnimationParse::Kind::None ? 1 : hi.frameCount;
+    info.canvasWidth = hi.sourceWidth;
+    info.canvasHeight = hi.sourceHeight;
+    info.loopCount = s.loopCount;
+    info.defaultImageParticipates = s.defaultImageParticipates;
+    info.frameDurationsMs = s.durationsMs;
+    std::uint64_t total = 0;
+    for (const std::uint32_t d : s.durationsMs) total += d;
+    info.totalDurationMs = static_cast<std::uint32_t>(std::min<std::uint64_t>(total, 0xFFFFFFFFull));
+    return info;
 }
 
 DecodeOutcome decodeFile(const DecodeOptions& options) {
@@ -1363,6 +2541,30 @@ DecodeOutcome decodeFile(const DecodeOptions& options) {
     headerDone = true;
     if (cancelled()) return finishError(CancelledError());
 
+    // 帧序号：静图仅接受 0 / kDefaultImageFrame；动画帧序号从 0 开始（0 = 首帧/首播放帧）。
+    const bool hasAnimation = hi.anim.kind != AnimationParse::Kind::None;
+    const std::uint32_t requestedFrame = options.frameIndex;
+    std::uint32_t playableIndex = 0;
+    bool useDefaultPoster = false;
+    if (hasAnimation) {
+        if (requestedFrame == kDefaultImageFrame) {
+            if (hi.anim.kind == AnimationParse::Kind::Apng && !hi.anim.apng.defaultImageParticipates) {
+                useDefaultPoster = true; // APNG 默认图不参与动画：返回海报静帧
+            } else {
+                playableIndex = 0;
+            }
+        } else if (requestedFrame >= hi.frameCount) {
+            return finishError(MakeError(ViewerError::Code::DecodeFailed, L"帧序号无效",
+                                         L"请求的帧序号 " + std::to_wstring(requestedFrame) +
+                                             L" 超出动画帧数（共 " + std::to_wstring(hi.frameCount) + L" 帧）。"));
+        } else {
+            playableIndex = requestedFrame;
+        }
+    } else if (requestedFrame != 0 && requestedFrame != kDefaultImageFrame) {
+        return finishError(MakeError(ViewerError::Code::DecodeFailed, L"帧序号无效",
+                                     L"该图片不是多帧动画，无法请求帧序号 " + std::to_wstring(requestedFrame) + L"。"));
+    }
+
     const DecodePlan plan =
         MakePlan(options.quality, hi.sourceWidth, hi.sourceHeight, options.targetWidth,
                  options.targetHeight, options.maxOutputPixels, options.allowLimitedPreview);
@@ -1397,24 +2599,71 @@ DecodeOutcome decodeFile(const DecodeOptions& options) {
     const std::uint32_t stride = plan.width * 4;
     if (cancelled()) return finishError(CancelledError());
 
-    bool decoded = false;
-    const bool scaling = plan.width != hi.sourceWidth || plan.height != hi.sourceHeight;
-    if (scaling) {
-        const FastResult fast = TryScaledDecode(hi.factory.Get(), hi.frame.Get(), hi.orientation,
-                                                hi.rawWidth, hi.rawHeight, hi.hasAlpha, plan.width,
-                                                plan.height, stride, pixels.data(), options.cancel);
-        if (fast == FastResult::Cancelled) return finishError(CancelledError());
-        if (fast == FastResult::OutOfMemory) return finishError(OutOfMemoryError());
-        decoded = fast == FastResult::Ok;
-    }
-    if (!decoded) {
-        const HRESULT hr = DecodeRobust(hi.factory.Get(), hi.frame.Get(), hi.orientation, plan.width,
-                                        plan.height, hi.sourceWidth, hi.sourceHeight, hi.hasAlpha,
-                                        stride, pixels.data());
+    if (!hasAnimation || useDefaultPoster) {
+        // 既有静图管线（APNG 默认海报也走这里：WIC frame 0 即默认图）。
+        bool decoded = false;
+        const bool scaling = plan.width != hi.sourceWidth || plan.height != hi.sourceHeight;
+        if (scaling) {
+            const FastResult fast = TryScaledDecode(hi.factory.Get(), hi.frame.Get(), hi.orientation,
+                                                    hi.rawWidth, hi.rawHeight, hi.hasAlpha, plan.width,
+                                                    plan.height, stride, pixels.data(), options.cancel);
+            if (fast == FastResult::Cancelled) return finishError(CancelledError());
+            if (fast == FastResult::OutOfMemory) return finishError(OutOfMemoryError());
+            decoded = fast == FastResult::Ok;
+        }
+        if (!decoded) {
+            const HRESULT hr = DecodeRobust(hi.factory.Get(), hi.frame.Get(), hi.orientation, plan.width,
+                                            plan.height, hi.sourceWidth, hi.sourceHeight, hi.hasAlpha,
+                                            stride, pixels.data());
+            if (FAILED(hr)) return finishError(ErrorFromHr(hr, hi.format));
+        }
+    } else {
+        // 动画帧：先按容器规范合成“原始方向”的预乘画布，再按 EXIF 方向与 Fit/Detail 规划缩放输出。
+        const std::uint64_t canvasPixels = static_cast<std::uint64_t>(hi.rawWidth) * hi.rawHeight;
+        if (canvasPixels > kMaxIntermediatePixels) return finishError(AnimationTooLarge(hi.rawWidth, hi.rawHeight));
+        std::vector<std::uint8_t> canvas;
+        try {
+            canvas.resize(static_cast<std::size_t>(canvasPixels) * 4);
+        } catch (const std::bad_alloc&) {
+            return finishError(OutOfMemoryError());
+        } catch (const std::length_error&) {
+            return finishError(OutOfMemoryError());
+        }
+        HRESULT hr = E_FAIL;
+        try {
+            if (hi.anim.kind == AnimationParse::Kind::Gif) {
+                hr = ComposeGifFrame(hi.factory.Get(), hi.decoder.Get(), hi.anim.gif, playableIndex, canvas,
+                                     options.cancel);
+            } else if (hi.anim.kind == AnimationParse::Kind::Webp) {
+                FileHandle animFile;
+                DWORD animErr = 0;
+                if (!animFile.Open(options.path, &animErr)) return finishError(OpenError(animErr, options.path));
+                hr = ComposeWebpFrame(hi.factory.Get(), animFile, hi.anim.webp, playableIndex, canvas,
+                                      options.cancel);
+            } else if (hi.anim.kind == AnimationParse::Kind::Apng) {
+                hr = ComposeApngFrame(hi.factory.Get(), hi.anim.apng, playableIndex, canvas, options.cancel);
+            }
+            if (SUCCEEDED(hr) && !cancelled()) {
+                hr = FinishCanvasFrame(hi.factory.Get(), canvas, hi.rawWidth, hi.rawHeight, hi.orientation,
+                                       hi.hasAlpha, plan.width, plan.height, stride, pixels.data());
+            }
+        } catch (const std::bad_alloc&) {
+            return finishError(OutOfMemoryError()); // 帧缓冲/重建 PNG 分配失败
+        } catch (const std::length_error&) {
+            return finishError(OutOfMemoryError());
+        }
+        if (hr == E_ABORT) return finishError(CancelledError());
+        if (cancelled()) return finishError(CancelledError());
         if (FAILED(hr)) return finishError(ErrorFromHr(hr, hi.format));
     }
     // “拷贝后”检查取消：若已取消则丢弃已解码像素，不能当作成功结果返回。
     if (cancelled()) return finishError(CancelledError());
+
+    const AnimationSchedule schedule = MakeSchedule(hi);
+    std::uint32_t frameDuration = 0;
+    if (hasAnimation && !useDefaultPoster && hi.animated && playableIndex < schedule.durationsMs.size()) {
+        frameDuration = schedule.durationsMs[playableIndex];
+    }
 
     out.frame.quality = plan.quality;
     out.frame.meta.width = plan.width;
@@ -1423,8 +2672,12 @@ DecodeOutcome decodeFile(const DecodeOptions& options) {
     out.frame.meta.sourceHeight = hi.sourceHeight;
     out.frame.meta.format = hi.format;
     out.frame.meta.orientation = hi.orientation;
-    out.frame.meta.hasAlpha = hi.hasAlpha;
+    out.frame.meta.hasAlpha = HasNonOpaquePixel(pixels);
     out.frame.meta.limitedPreview = plan.limitedPreview;
+    out.frame.meta.animated = hi.animated;
+    out.frame.meta.frameCount = hasAnimation ? hi.frameCount : 1;
+    out.frame.meta.frameIndex = useDefaultPoster ? kDefaultImageFrame : (hasAnimation ? playableIndex : 0);
+    out.frame.meta.frameDurationMs = frameDuration;
     out.frame.stride = stride;
     out.frame.pixels = std::move(pixels);
     out.frame.limitedPreview = plan.limitedPreview;

@@ -51,6 +51,12 @@ public:
     const std::wstring& lastError() const { return lastError_; }
     std::uint64_t gpuBytes() const { return gpuBytes_; }
     std::uint64_t renderCount() const { return renderCount_; }
+    // 恢复成功次数（真实错误恢复与测试注入恢复均计入）。
+    std::uint64_t recoverCount() const { return recoverCount_; }
+    // 已由 render() 处理的模拟设备丢失次数。
+    std::uint64_t simulatedLossCount() const { return simulatedLossCount_; }
+    // 测试注入：下一次 render() 模拟设备丢失并走 recoverDevice() 重建路径；仅在已附加时生效。
+    bool simulateDeviceLossForTest();
     double lastDrawMs() const { return lastDrawMs_; }
     double lastPresentMs() const { return lastPresentMs_; }
     // 以当前帧与视图离屏重放 D2D 绘制并保存 PNG（验证/截图用，不改变交换链状态）。
@@ -96,6 +102,9 @@ private:
     float scaleY_ = 1.0f;
     std::uint64_t gpuBytes_ = 0;
     std::uint64_t renderCount_ = 0;
+    std::uint64_t recoverCount_ = 0;
+    std::uint64_t simulatedLossCount_ = 0;
+    bool simulatedLossPending_ = false;
     double lastDrawMs_ = 0.0;
     double lastPresentMs_ = 0.0;
     std::wstring lastError_;

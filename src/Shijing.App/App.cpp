@@ -4,6 +4,10 @@
 #include "Ui/Ui.h"
 
 #include <shellapi.h>
+#include <appmodel.h>
+
+#include <winrt/Windows.ApplicationModel.Activation.h>
+#include <winrt/Microsoft.Windows.AppLifecycle.h>
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
@@ -70,18 +74,119 @@ AppOptions parseAppOptions(const std::wstring& commandLine) {
     return o;
 }
 
+namespace {
+
+// 仅打包（MSIX，具有包标识）进程返回 true；未打包 exe 保持纯命令行行为。
+bool hasPackageIdentity() {
+    UINT32 length = 0;
+    const LONG rc = GetCurrentPackageFullName(&length, nullptr);
+    return rc != APPMODEL_ERROR_NO_PACKAGE;
+}
+
+bool samePath(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool containsPath(const std::vector<std::wstring>& list, const std::wstring& path) {
+    for (const auto& item : list) {
+        if (samePath(item, path)) return true;
+    }
+    return false;
+}
+
+// 保持激活顺序追加，已存在的路径（不区分大小写）不重复添加。
+void appendUniqueFiles(std::vector<std::wstring>& target, const std::vector<std::wstring>& extra) {
+    for (const auto& path : extra) {
+        if (path.empty() || containsPath(target, path)) continue;
+        target.push_back(path);
+    }
+}
+
+// 把激活携带的启动参数（由 parseAppOptions 解析）合并进命令行结果；命令行优先，文件去重保序。
+void mergeParsedOptions(AppOptions& target, const AppOptions& extra) {
+    appendUniqueFiles(target.files, extra.files);
+    if (target.openFile.empty()) target.openFile = extra.openFile;
+    if (target.openDir.empty()) target.openDir = extra.openDir;
+    if (target.automationPipe.empty()) target.automationPipe = extra.automationPipe;
+    if (target.enumDelayMs == 0) target.enumDelayMs = extra.enumDelayMs;
+    if (!target.noStorage && extra.noStorage) target.noStorage = true;
+    target.mixedRequested = target.mixedRequested || extra.mixedRequested;
+    target.hasPositional = target.hasPositional || extra.hasPositional;
+    if (!target.modeForced && extra.modeForced) {
+        target.modeForced = true;
+        target.windowMode = extra.windowMode;
+    }
+    // 与 parseAppOptions 相同的规则：有文件且未强制模式时默认快看。
+    if (!target.modeForced && !target.files.empty()) {
+        target.windowMode = shijing::WindowMode::QuickLook;
+    }
+}
+
+} // namespace
+
+bool applyAppActivationArgs(AppOptions& options) {
+    // 未打包 exe：不调用 AppLifecycle，命令行行为与原实现完全一致。
+    if (!hasPackageIdentity()) return false;
+    try {
+        using winrt::Microsoft::Windows::AppLifecycle::AppActivationArguments;
+        using winrt::Microsoft::Windows::AppLifecycle::AppInstance;
+        using winrt::Microsoft::Windows::AppLifecycle::ExtendedActivationKind;
+
+        const AppActivationArguments activation = AppInstance::GetCurrent().GetActivatedEventArgs();
+        const ExtendedActivationKind kind = activation.Kind();
+        if (kind == ExtendedActivationKind::File) {
+            // 文件激活：取 IFileActivatedEventArgs.Files（StorageFile.Path），按激活顺序合并为临时列表。
+            const auto fileArgs = activation.Data().as<winrt::Windows::ApplicationModel::Activation::IFileActivatedEventArgs>();
+            std::vector<std::wstring> activatedFiles;
+            for (const auto& item : fileArgs.Files()) {
+                const auto file = item.try_as<winrt::Windows::Storage::StorageFile>();
+                if (!file) continue;
+                const std::wstring path = file.Path().c_str();
+                if (!path.empty()) activatedFiles.push_back(path);
+            }
+            if (activatedFiles.empty()) return false;
+            appendUniqueFiles(options.files, activatedFiles);
+            options.hasPositional = true;
+            if (!options.modeForced) {
+                // 单文件默认快看；命令行 --browser/--quick 已设置 modeForced，此处不覆盖。
+                options.windowMode = shijing::WindowMode::QuickLook;
+            }
+            shijing::ui::debugLog(L"activation: file count=" + std::to_wstring(activatedFiles.size()));
+            return true;
+        }
+        if (kind == ExtendedActivationKind::Launch) {
+            // 启动激活：Arguments 按现有命令行语义解析后合并（命令行已有参数优先）。
+            const auto launchArgs = activation.Data().try_as<winrt::Windows::ApplicationModel::Activation::ILaunchActivatedEventArgs>();
+            if (!launchArgs) return false;
+            const std::wstring arguments = launchArgs.Arguments().c_str();
+            if (arguments.empty()) return true;
+            AppOptions extra = parseAppOptions(L"Shijing.App.exe " + arguments);
+            mergeParsedOptions(options, extra);
+            shijing::ui::debugLog(L"activation: launch arguments merged");
+            return true;
+        }
+        return false;
+    } catch (...) {
+        // 未打包运行、Windows App SDK 运行时尚未就绪等：安全回退到命令行解析结果。
+        return false;
+    }
+}
+
 App::App(AppOptions options) : options_(std::move(options)) {}
 
 App::~App() = default;
 
 void App::OnLaunched(LaunchActivatedEventArgs const&) {
     shijing::ui::debugLog(L"App::OnLaunched enter");
+    // 若 wWinMain 阶段 AppLifecycle 尚未就绪（读取失败），在创建主窗口前再试一次；合并按路径去重，幂等。
+    applyAppActivationArgs(options_);
     Resources().MergedDictionaries().Append(XamlControlsResources());
     shijing::ui::debugLog(L"App::OnLaunched resources ok");
     auto window = winrt::make<MainWindow>(options_);
     shijing::ui::debugLog(L"App::OnLaunched window made");
     window_ = window;
     window_.Activate();
+    shijing::ui::markWindowActivated();
     shijing::ui::debugLog(L"App::OnLaunched window activated");
 }
 

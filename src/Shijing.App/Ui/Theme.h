@@ -41,6 +41,9 @@ SolidColorBrush makeBrush(Color c);
 Palette lightPalette();
 Palette darkPalette();
 Palette paletteFor(bool dark);
+// 高对比度调色板：黑底/白字/高亮色。useSystemColors=true 时取系统高对比度颜色（GetSysColor），
+// false 时使用固定的高对比黑底配色（用于测试模拟）。
+Palette highContrastPalette(bool useSystemColors);
 
 // Tag 形如 "bg:card|bd:subtle|fg:primary"，递归应用到整棵可视树。
 void setRole(const DependencyObject& element, const wchar_t* role);

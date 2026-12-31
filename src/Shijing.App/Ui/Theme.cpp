@@ -87,6 +87,58 @@ Palette darkPalette() {
 
 Palette paletteFor(bool dark) { return dark ? darkPalette() : lightPalette(); }
 
+Palette highContrastPalette(bool useSystemColors) {
+    Palette p{};
+    auto sys = [](int index) {
+        const COLORREF r = GetSysColor(index);
+        Color c{};
+        c.A = 255;
+        c.R = GetRValue(r);
+        c.G = GetGValue(r);
+        c.B = GetBValue(r);
+        return c;
+    };
+    Color window = argb(0xFF000000);
+    Color windowText = argb(0xFFFFFFFF);
+    Color highlight = argb(0xFFFFFF00);
+    Color highlightText = argb(0xFF000000);
+    Color grayText = argb(0xFFC8C8C8);
+    if (useSystemColors) {
+        window = sys(COLOR_WINDOW);
+        windowText = sys(COLOR_WINDOWTEXT);
+        highlight = sys(COLOR_HIGHLIGHT);
+        highlightText = sys(COLOR_HIGHLIGHTTEXT);
+        grayText = sys(COLOR_GRAYTEXT);
+    }
+    p.page = window;
+    p.sidebar = window;
+    p.toolbar = window;
+    p.canvas = window;
+    p.card = window;
+    p.cardGlass = window;
+    p.primary = windowText;
+    p.secondary = windowText;
+    p.muted = grayText;
+    p.accent = highlight;
+    p.onAccent = highlightText;
+    // 选中态保持窗口底色，用高亮色文字/描边标识，避免高对比主题下高亮底与高亮字同色而不可读。
+    p.selected = window;
+    p.hover = window;
+    p.border = windowText;
+    p.subtle = window;
+    p.danger = windowText;
+    p.dangerSoft = window;
+    p.chip = window;
+    p.scrim = withAlpha(argb(0xFF000000), 0xCC);
+    p.input = window;
+    p.checkerA = window;
+    p.checkerB = windowText;
+    p.shadow = argb(0xFF000000);
+    p.white = windowText;
+    p.black = window;
+    return p;
+}
+
 namespace {
 Color colorForToken(const std::wstring& token, const Palette& p) {
     if (token == L"page") return p.page;

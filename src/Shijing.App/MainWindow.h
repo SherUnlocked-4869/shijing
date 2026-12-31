@@ -9,6 +9,10 @@
 #include "Ui/Ui.h"
 #include "Widgets/ImageGrid.h"
 #include "Widgets/ThumbnailStrip.h"
+#include "shijing/cache/BudgetTracker.h"
+#include "shijing/cache/CacheLimits.h"
+#include "shijing/cache/DiskThumbnailCache.h"
+#include "shijing/cache/FrameCache.h"
 #include "shijing/navigation.h"
 #include "shijing/present_gate.h"
 #include "shijing/viewport.h"
@@ -101,19 +105,36 @@ private:
     void CancelFrameJobs();
     void CancelPrefetchJobs();
     void PrefetchNeighbors(int centerIndex, std::uint32_t tw, std::uint32_t th);
-    void OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::wstring& cacheKey, bool cacheHit);
-    void OnDetailResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::wstring& cacheKey);
-    void OnPrefetchResult(std::uint64_t session, const std::wstring& cacheKey, const shijing::imaging::DecodeOutcome& outcome);
+    void OnFitResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::string& cacheKey, bool cacheHit);
+    void OnDetailResult(shijing::Ticket ticket, shijing::imaging::DecodeOutcome outcome, const std::string& cacheKey);
+    void OnPrefetchResult(std::uint64_t session, const std::string& cacheKey, std::uint64_t jobId, const shijing::imaging::DecodeOutcome& outcome);
+    bool ReleasePrefetchReservation(std::uint64_t jobId);
     bool PresentFrame(const std::shared_ptr<shijing::DecodedFrame>& frame, const shijing::Ticket& ticket,
                       shijing::DecodeQuality quality, bool cacheHit, double startedAtMs);
     void HandleFitFailure(const shijing::ViewerError& error);
     void OnResizeDebounce();
     void OnProgressDebounce();
 
-    std::wstring MakeCacheKey(const shijing::FileEntry& entry, shijing::DecodeQuality quality,
-                              std::uint32_t tw, std::uint32_t th) const;
-    std::shared_ptr<shijing::DecodedFrame> CacheGet(const std::wstring& key);
-    void CachePut(const std::wstring& key, std::shared_ptr<shijing::DecodedFrame> frame);
+    // ---------- 动画播放（GIF / 动画 WebP / APNG）----------
+    void ResetAnimationState();
+    void UpdateAnimationUi();
+    void StartAnimationProbe(std::uint64_t selSerial, std::uint64_t folderSerial, const std::wstring& path);
+    void OnAnimationProbed(std::uint64_t selSerial, std::uint64_t folderSerial, shijing::imaging::AnimationInfo info, const shijing::ViewerError& error);
+    void RequestAnimationFrame(std::uint32_t frameIndex);
+    void OnAnimationFrameResult(shijing::Ticket ticket, std::uint32_t frameIndex, shijing::DecodeQuality quality, const std::string& cacheKey, shijing::imaging::DecodeOutcome outcome);
+    void OnAnimationTimer();
+    void ScheduleAnimationTimer();
+    void AnimationPlay();
+    void AnimationPause();
+    void ToggleAnimationPlayback();
+    bool AnimationSeek(int frameIndex);
+    shijing::DecodeQuality AnimationFrameQuality() const;
+    std::uint32_t AnimationFrameDurationMs() const;
+
+    std::string MakeCacheKey(const shijing::FileEntry& entry, shijing::DecodeQuality quality,
+                             std::uint32_t tw, std::uint32_t th, std::uint32_t frameIndex = 0) const;
+    std::shared_ptr<shijing::DecodedFrame> CacheGet(const std::string& key);
+    void CachePut(const std::string& key, std::shared_ptr<shijing::DecodedFrame> frame);
     void CacheClear();
 
     // ---------- 缩略图 ----------
@@ -121,6 +142,15 @@ private:
                           shijing::ui::ThumbnailCallback callback);
     mxm::ImageSource MakeSoftwareBitmapSource(const shijing::DecodedFrame& frame);
     void TrimThumbnailCache();
+    void InitThumbnailDiskCache();
+    bool SetDiskCacheEnabledFromUi(bool on);
+    bool ClearThumbnailDiskCache();
+    bool ScanThumbnailDiskCache();
+    std::wstring DiskCacheStatsLine() const;
+    void RefreshDiskCacheStatsLabel();
+    void NoteUserActivity();
+    void OnIdleTick();
+    void PerformIdleTrim();
 
     // ---------- 单图交互 ----------
     void OnCanvasWheel(const winrt::Windows::Foundation::IInspectable&, mx::Input::PointerRoutedEventArgs const& e);
@@ -155,11 +185,17 @@ private:
     void HandleEscape();
     bool IsTextEditingFocus() const;
     bool IsDialogOpen() const;
+    bool MoveFocusByTab(bool backward);
+    void MoveFocusInDialog(bool backward);
+    void FocusFirstInDialog();
+    std::wstring FocusedAutomationName() const;
     void FocusMain();
     void OpenImagePicker();
     void OpenFolderPicker();
     void OnFilesPicked(const std::vector<std::wstring>& files);
     void OnFolderPicked(const std::wstring& dir);
+    void PickFolderThen(std::function<void(const std::wstring&)> onPicked);
+    void OnRelinkFolderPicked(std::int64_t folderId, const std::wstring& dir);
     void OnDragOver(const winrt::Windows::Foundation::IInspectable&, mx::DragEventArgs const& e);
     void OnDrop(const winrt::Windows::Foundation::IInspectable&, mx::DragEventArgs const& e);
     void HandleDroppedItems(const std::vector<winrt::Windows::Storage::IStorageItem>& items);
@@ -169,6 +205,7 @@ private:
     void ExitFullscreen();
     void ToggleInfo();
     void UpdateInfoPanel();
+    bool SystemHighContrastOn() const;
     void ToggleFavoriteCurrent();
     void OpenInExplorer();
     void ShowMoreMenu(const mx::FrameworkElement& anchor);
@@ -221,6 +258,13 @@ private:
     void RemoveFavoriteFlow(const shijing::storage::FolderRecord& record);
     void OpenFolderFromSidebar(const shijing::storage::FolderRecord& record);
     void MoveFavorite(const shijing::storage::FolderRecord& record, int delta);
+    void ReorderFavoriteTo(std::int64_t id, int targetIndex);
+    bool RelinkFavorite(const shijing::storage::FolderRecord& record, const std::wstring& newPath);
+    void RelinkFavoriteWithPicker(const shijing::storage::FolderRecord& record);
+    void HandleFavoriteDrop(const std::wstring& text, int targetIndex);
+    void SetSidebarWidthDip(double dip, bool persist);
+    void SetHistoryEnabledFromUi(bool on);
+    void ClearHistoryFromUi();
     void UpdateSidebarLayout();
     void BuildSidebar();
     void PendingRestoreAfterSnapshot();
@@ -315,6 +359,8 @@ private:
     mxc::Button quickFitBtn_{ nullptr };
     mxc::Button quickInfoBtn_{ nullptr };
     mxc::Button quickFullscreenBtn_{ nullptr };
+    mxc::Button playPauseBtn_{ nullptr };
+    mxc::Button quickPlayPauseBtn_{ nullptr };
 
     // 空态 / 错误 / 信息成员
     mxc::TextBlock emptyTitle_{ nullptr };
@@ -401,10 +447,26 @@ private:
     std::uint64_t fitJobId_ = 0;
     std::uint64_t detailJobId_ = 0;
     std::vector<std::uint64_t> prefetchJobIds_;
-    std::unordered_set<std::wstring> prefetchInFlight_;
+    std::unordered_map<std::uint64_t, std::uint64_t> prefetchJobBytes_;
+    std::unordered_set<std::string> prefetchInFlight_;
+    shijing::cache::BudgetTracker prefetchBudget_{ shijing::cache::kInFlightDecodeCapBytes };
     mxd::DispatcherQueueTimer resizeTimer_{ nullptr };
     mxd::DispatcherQueueTimer watchTimer_{ nullptr };
+    mxd::DispatcherQueueTimer idleTimer_{ nullptr };
     bool resizeTimerRunning_ = false;
+
+    // 动画播放状态（M4）：探测信息、当前帧、播放/循环、在途动画 job。
+    bool animated_ = false;
+    bool animationLoaded_ = false;
+    bool animProbePending_ = false;
+    shijing::imaging::AnimationInfo animInfo_{};
+    std::uint32_t animationFrame_ = 0;
+    bool animationPlaying_ = false;
+    std::uint32_t animationLoopsCompleted_ = 0;
+    std::uint64_t animJobId_ = 0;
+    bool animInFlight_ = false;
+    std::uint32_t animInFlightFrame_ = 0;
+    mxd::DispatcherQueueTimer animTimer_{ nullptr };
 
     // 指针交互
     bool dragging_ = false;
@@ -417,17 +479,16 @@ private:
     winrt::Windows::Foundation::Point touchLast_{ 0, 0 };
     bool syncingScroll_ = false;
 
-    // CPU 帧缓存（64 MiB 软上限）
-    std::unordered_map<std::wstring, std::shared_ptr<shijing::DecodedFrame>> frameCache_;
-    std::list<std::wstring> frameCacheLru_;
-    std::size_t frameCacheBytes_ = 0;
-    static constexpr std::size_t kFrameCacheCap = 64u * 1024u * 1024u;
+    // CPU 帧缓存（64 MiB；FrameCache 内部按 pixels.size() 做 LRU，命中键保存当前帧供空闲裁剪保留）
+    shijing::cache::FrameCache frameCache_{ shijing::cache::kCpuFrameCacheCapBytes };
+    std::string currentFrameCacheKey_;
 
     // 缩略图缓存与去重
     std::unordered_map<std::wstring, mxm::ImageSource> thumbSources_;
     std::unordered_map<std::wstring, ThumbPending> thumbPending_;
     std::list<std::wstring> thumbLru_;
     static constexpr std::size_t kThumbCacheMax = 260;
+    std::shared_ptr<shijing::cache::DiskThumbnailCache> thumbDiskCache_;
 
     // 视觉/布局状态
     bool quickBarShown_ = false;
@@ -436,6 +497,10 @@ private:
     winrt::Windows::Foundation::Rect savedWindowRect_{ 0, 0, 1180, 760 };
     bool savedMaximized_ = false;
     double lastInputActivityMs_ = 0.0;
+    double idleDelayMs_ = 30000.0;
+    double lastIdleTrimAtMs_ = -1.0;
+    std::uint64_t idleTrimCount_ = 0;
+    double lastObservedGridOffset_ = 0.0;
     double firstOpenAtMs_ = 0.0;
     std::wstring lastLoadingText_;
 
@@ -443,6 +508,7 @@ private:
     mxc::Grid dialogLayer_{ nullptr };
     mxc::Border dialogCard_{ nullptr };
     mxc::StackPanel dialogBody_{ nullptr };
+    mxc::TextBlock diskCacheStatsText_{ nullptr };
     bool dialogOpen_ = false;
     enum class DialogKind { None, Settings, Rename };
     DialogKind dialogKind_ = DialogKind::None;
@@ -471,6 +537,24 @@ private:
     bool sidebarOverlay_ = false;
     double sidebarWidthDip_ = 184.0;
     bool sidebarNarrowInitialized_ = false;
+    mxc::Border sidebarGrip_{ nullptr };
+    bool sidebarResizing_ = false;
+    std::uint32_t sidebarResizePointerId_ = 0;
+    double sidebarResizeStartX_ = 0.0;
+    double sidebarResizeStartWidth_ = 184.0;
+
+    // 更多菜单 / 紧凑布局 / 高对比度
+    mxc::MenuFlyout moreFlyout_{ nullptr };
+    bool moreMenuOpen_ = false;
+    bool compactLayout_ = false;
+    bool highContrastSim_ = false;
+    bool highContrastActive_ = false;
+    bool lastSystemHighContrast_ = false;
+    int dialogFocusTries_ = 0;
+    mxd::DispatcherQueueTimer highContrastTimer_{ nullptr };
+    mxd::DispatcherQueueTimer dialogFocusTimer_{ nullptr };
+    int refreshCount_ = 0;
+    double enumCompleteAtMs_ = -1.0;
 
     // 文件夹状态恢复
     bool restorePending_ = false;
@@ -488,6 +572,8 @@ private:
     double lastPresentLatencyMs_ = -1.0;
     bool lastPresentCacheHit_ = false;
     double firstFrameAtMs_ = -1.0;
+    double processToLoadedMs_ = -1.0;
+    double processToFirstFrameMs_ = -1.0;
     std::optional<std::wstring> startupRestoreDir_;
 
     // 自动化测试通道

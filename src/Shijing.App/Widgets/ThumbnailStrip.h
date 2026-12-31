@@ -25,7 +25,7 @@ public:
 
 private:
     struct Cell {
-        winrt::Microsoft::UI::Xaml::Controls::Border border{ nullptr };
+        winrt::Microsoft::UI::Xaml::Controls::Button border{ nullptr };
         winrt::Microsoft::UI::Xaml::Controls::Image image{ nullptr };
         int boundIndex = -1;
         std::uint64_t generation = 0;

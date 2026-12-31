@@ -73,6 +73,7 @@ void CanvasRenderer::detach() {
     checkerBitmap_ = nullptr;
     checkerBrush_ = nullptr;
     attached_ = false;
+    simulatedLossPending_ = false;
     panel_ = nullptr;
     dirty_ = true;
 }
@@ -354,12 +355,37 @@ bool CanvasRenderer::recoverDevice() {
     return true;
 }
 
+bool CanvasRenderer::simulateDeviceLossForTest() {
+    // 只做标记，不在此处触碰 D3D/D2D；资源释放与重建统一在下一次 render()（UI 线程）完成。
+    if (!attached_ || !panel_) return false;
+    simulatedLossPending_ = true;
+    dirty_ = true;
+    return true;
+}
+
 bool CanvasRenderer::render() {
-    if (!attached_ || !swapChain_ || !targetBitmap_) return false;
-    if (!dirty_) return true;
+    if (!attached_) return false;
+    const bool simulatedLoss = simulatedLossPending_;
+    const bool resourcesReady = swapChain_ && targetBitmap_ && d2dContext_;
+    if (!simulatedLoss && !dirty_) return resourcesReady;
+    // 先消费本次请求；任何失败都把 dirty_ 留为 true，下一次 render() 可继续恢复/重绘，避免静默“成功”。
     dirty_ = false;
-    if (drawOnce()) { ++renderCount_; return true; }
-    if (!recoverDevice()) return false;
+    if (simulatedLoss) {
+        simulatedLossPending_ = false;
+        ++simulatedLossCount_;
+        lastError_.clear();
+        // 释放 target/device/swapchain 并按当前尺寸、当前帧重建、重新上传。
+        if (!recoverDevice()) { dirty_ = true; return false; }
+        ++recoverCount_;
+        dirty_ = false;
+        if (drawOnce()) { ++renderCount_; return true; }
+        dirty_ = true;
+        return false;
+    }
+    if (resourcesReady && drawOnce()) { ++renderCount_; return true; }
+    // 真实设备丢失（或资源未就绪）：走既有恢复路径，重建后重绘一次。
+    if (!recoverDevice()) { dirty_ = true; return false; }
+    ++recoverCount_;
     dirty_ = false;
     if (drawOnce()) { ++renderCount_; return true; }
     dirty_ = true;

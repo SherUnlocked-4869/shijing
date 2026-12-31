@@ -10,13 +10,15 @@ using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+using namespace winrt::Microsoft::UI::Xaml::Input;
 
 namespace shijing::ui {
 
 namespace {
 constexpr double kMargin = 18.0;
 constexpr double kSpacing = 14.0;
-constexpr double kTargetColumn = 160.0;
+constexpr double kMinTargetColumn = 96.0;
+constexpr double kMaxTargetColumn = 280.0;
 } // namespace
 
 ImageGrid::ImageGrid() : palette_(lightPalette()) {
@@ -43,12 +45,31 @@ ImageGrid::ImageGrid() : palette_(lightPalette()) {
         viewportW_ = args.NewSize().Width;
         viewportH_ = args.NewSize().Height;
         if (!active_ || viewportW_ < 2.0 || viewportH_ < 2.0) return;
+        if (pendingAnchorIndex_ >= 0) {
+            tryApplyPendingAnchor();
+            if (pendingEnsureVisible_) { pendingEnsureVisible_ = false; ensureVisible(current_); }
+            return;
+        }
+        if (stableAnchorIndex_ < 0) updateStableAnchorFromOffset(scroller_.VerticalOffset());
         updateGeometry();
-        layoutVisible();
+        if (stableAnchorIndex_ >= 0 && stableAnchorIndex_ < static_cast<int>(entries_.size())) restoreAnchor(stableAnchorIndex_, stableAnchorOffsetDip_);
+        else layoutVisible();
         if (pendingEnsureVisible_) { pendingEnsureVisible_ = false; ensureVisible(current_); }
     });
     scroller_.ViewChanged([this](auto&&, ScrollViewerViewChangedEventArgs const&) {
         layoutVisible();
+        updateStableAnchorFromOffset(scroller_.VerticalOffset());
+    });
+    root_.PointerWheelChanged([this](auto&&, PointerRoutedEventArgs const& e) {
+        if (!active_) return;
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (!ctrl) return; // 非 Ctrl 滚轮：交给 ScrollViewer 正常滚动。
+        const auto props = e.GetCurrentPoint(root_).Properties();
+        if (props.IsHorizontalMouseWheel()) return;
+        const int delta = props.MouseWheelDelta();
+        if (delta == 0) return;
+        adjustTargetColumnWidthByWheel(static_cast<double>(std::clamp(delta, -960, 960)));
+        e.Handled(true);
     });
     debugLog(L"ImageGrid ctor exit");
 }
@@ -74,14 +95,15 @@ void ImageGrid::setEntries(const std::vector<FileEntry>& entries) {
         cell.button.Visibility(Visibility::Collapsed);
     }
     updateGeometry();
-    layoutVisible();
+    if (pendingAnchorIndex_ >= 0) tryApplyPendingAnchor();
+    else layoutVisible();
 }
 
 void ImageGrid::updateGeometry() {
     if (viewportW_ <= 0.0) viewportW_ = std::max(1.0, root_.ActualWidth());
     if (viewportH_ <= 0.0) viewportH_ = std::max(1.0, root_.ActualHeight());
     const double avail = std::max(80.0, viewportW_ - 2.0 * kMargin - 14.0);
-    columns_ = std::max(1, static_cast<int>(std::floor((avail + kSpacing) / (kTargetColumn + kSpacing))));
+    columns_ = std::max(1, static_cast<int>(std::floor((avail + kSpacing) / (targetColumnW_ + kSpacing))));
     cellW_ = std::floor((avail - static_cast<double>(columns_ - 1) * kSpacing) / static_cast<double>(columns_));
     imageH_ = std::round(cellW_ * 0.66);
     cellH_ = imageH_ + 27.0;
@@ -111,6 +133,7 @@ ImageGrid::Cell ImageGrid::makeCell() {
     cell.button.VerticalAlignment(VerticalAlignment::Top);
     cell.button.Width(cellW_);
     cell.button.Height(cellH_);
+    cell.button.UseSystemFocusVisuals(true);
     cell.button.Background(makeBrush(withAlpha(palette_.primary, 0)));
     cell.button.BorderBrush(makeBrush(withAlpha(palette_.accent, 0)));
 
@@ -172,6 +195,7 @@ void ImageGrid::bindCell(Cell& cell, int index) {
     cell.name.Text(hstring(entry.name));
     ToolTipService::SetToolTip(cell.button, box_value(hstring(entry.name)));
     Automation::AutomationProperties::SetName(cell.button, hstring(entry.name));
+    Automation::AutomationProperties::SetHelpText(cell.button, hstring(L"第 " + std::to_wstring(index + 1) + L" 张，共 " + std::to_wstring(entries_.size()) + L" 张。按 Enter 打开单图视图"));
     applyCellStyle(cell);
     const std::uint64_t gen = ++nextGeneration_;
     cell.generation = gen;
@@ -194,6 +218,7 @@ void ImageGrid::applyCellStyle(Cell& cell) {
     cell.button.BorderBrush(makeBrush(active ? palette_.accent : withAlpha(palette_.accent, 0)));
     cell.button.Background(makeBrush(active ? palette_.selected : withAlpha(palette_.primary, 0)));
     if (cell.name) cell.name.Foreground(makeBrush(active ? palette_.accent : palette_.secondary));
+    Automation::AutomationProperties::SetItemStatus(cell.button, hstring(active ? L"已选中" : L"未选中"));
 }
 
 void ImageGrid::layoutVisible() {
@@ -294,13 +319,14 @@ void ImageGrid::ensureVisible(int index) {
     if (itemTop < offset + 8.0) target = std::max(0.0, itemTop - 8.0);
     else if (itemBottom > offset + viewportH_ - 8.0) target = std::min(std::max(0.0, canvas_.Height() - viewportH_), itemBottom - viewportH_ + 8.0);
     if (std::abs(target - offset) > 0.5) {
+        updateStableAnchorFromOffset(target);
         scroller_.ScrollToVerticalOffset(target);
     }
 }
 
-void ImageGrid::focusCurrent() {
+void ImageGrid::focusCurrent(bool ensureVisibleNow) {
     if (current_ < 0) return;
-    ensureVisible(current_);
+    if (ensureVisibleNow) ensureVisible(current_);
     for (auto& cell : cells_) {
         if (cell.boundIndex == current_ && cell.button && cell.button.Visibility() == Visibility::Visible) {
             cell.button.Focus(FocusState::Keyboard);
@@ -314,7 +340,9 @@ double ImageGrid::verticalOffset() const {
 }
 
 void ImageGrid::setVerticalOffset(double offset) {
-    scroller_.ScrollToVerticalOffset(std::max(0.0, offset));
+    const double target = std::max(0.0, offset);
+    updateStableAnchorFromOffset(std::min(target, maxVerticalOffset()));
+    scroller_.ScrollToVerticalOffset(target);
 }
 
 void ImageGrid::setActive(bool active) {
@@ -323,9 +351,13 @@ void ImageGrid::setActive(bool active) {
     if (active_) {
         viewportW_ = root_.ActualWidth();
         viewportH_ = root_.ActualHeight();
-        if (viewportW_ >= 2.0 && viewportH_ >= 2.0) {
+        if (pendingAnchorIndex_ >= 0) {
+            tryApplyPendingAnchor();
+        } else if (viewportW_ >= 2.0 && viewportH_ >= 2.0) {
+            if (stableAnchorIndex_ < 0) updateStableAnchorFromOffset(scroller_.VerticalOffset());
             updateGeometry();
-            layoutVisible();
+            if (stableAnchorIndex_ >= 0 && stableAnchorIndex_ < static_cast<int>(entries_.size())) restoreAnchor(stableAnchorIndex_, stableAnchorOffsetDip_);
+            else layoutVisible();
         }
     } else {
         for (auto& c : cells_) {
@@ -343,8 +375,114 @@ void ImageGrid::relayout() {
     if (root_.ActualWidth() < 2.0 || root_.ActualHeight() < 2.0) return;
     viewportW_ = root_.ActualWidth();
     viewportH_ = root_.ActualHeight();
+    if (pendingAnchorIndex_ >= 0) { tryApplyPendingAnchor(); return; }
+    relayoutPreservingAnchor();
+}
+
+void ImageGrid::relayoutPreservingAnchor() {
+    if (stableAnchorIndex_ < 0) updateStableAnchorFromOffset(scroller_.VerticalOffset());
     updateGeometry();
+    if (stableAnchorIndex_ >= 0 && stableAnchorIndex_ < static_cast<int>(entries_.size())) restoreAnchor(stableAnchorIndex_, stableAnchorOffsetDip_);
+    else layoutVisible();
+}
+
+void ImageGrid::setTargetColumnWidthDip(double dip) {
+    if (!std::isfinite(dip)) return;
+    const double clamped = std::clamp(dip, kMinTargetColumn, kMaxTargetColumn);
+    if (std::abs(clamped - targetColumnW_) < 0.01) return;
+    targetColumnW_ = clamped;
+    if (viewportW_ < 2.0) {
+        viewportW_ = root_.ActualWidth();
+        viewportH_ = root_.ActualHeight();
+    }
+    if (viewportW_ >= 2.0) relayoutPreservingAnchor();
+    else updateGeometry();
+}
+
+bool ImageGrid::adjustTargetColumnWidthByWheel(double delta) {
+    if (!active_ || !std::isfinite(delta) || delta == 0.0) return false;
+    const double next = targetColumnW_ + (delta / 120.0) * 12.0;
+    const double clamped = std::clamp(next, kMinTargetColumn, kMaxTargetColumn);
+    if (std::abs(clamped - targetColumnW_) < 0.01) return false;
+    setTargetColumnWidthDip(clamped);
+    return true;
+}
+
+int ImageGrid::topAnchorIndex() const {
+    if (entries_.empty() || columns_ <= 0) return -1;
+    const int rows = (static_cast<int>(entries_.size()) + columns_ - 1) / columns_;
+    const double top = scroller_.VerticalOffset();
+    int row = static_cast<int>(std::floor((top - kMargin) / std::max(1.0, rowStride_)));
+    row = std::clamp(row, 0, rows - 1);
+    return row * columns_;
+}
+
+double ImageGrid::topAnchorOffsetDip() const {
+    const int idx = topAnchorIndex();
+    if (idx < 0) return 0.0;
+    const double rowTop = kMargin + static_cast<double>(rowOf(idx)) * rowStride_;
+    return scroller_.VerticalOffset() - rowTop;
+}
+
+double ImageGrid::maxVerticalOffset() const {
+    return std::max(0.0, canvas_.Height() - std::max(viewportH_, 1.0));
+}
+
+bool ImageGrid::restoreAnchor(int anchorIndex, double offsetWithinRowDip) {
+    if (anchorIndex < 0 || anchorIndex >= static_cast<int>(entries_.size()) || columns_ <= 0) return false;
+    const double rowTop = kMargin + static_cast<double>(rowOf(anchorIndex)) * rowStride_;
+    const double target = std::clamp(rowTop + offsetWithinRowDip, 0.0, maxVerticalOffset());
+    updateStableAnchorFromOffset(target);
+    scroller_.ScrollToVerticalOffset(target);
     layoutVisible();
+    return true;
+}
+
+void ImageGrid::updateStableAnchorFromOffset(double offset) {
+    if (entries_.empty() || columns_ <= 0) {
+        stableAnchorIndex_ = -1;
+        stableAnchorOffsetDip_ = 0.0;
+        return;
+    }
+    const int rows = (static_cast<int>(entries_.size()) + columns_ - 1) / columns_;
+    const double clamped = std::clamp(offset, 0.0, maxVerticalOffset());
+    int row = static_cast<int>(std::floor((clamped - kMargin) / std::max(1.0, rowStride_)));
+    row = std::clamp(row, 0, rows - 1);
+    stableAnchorIndex_ = row * columns_;
+    stableAnchorOffsetDip_ = clamped - (kMargin + static_cast<double>(row) * rowStride_);
+}
+
+void ImageGrid::requestAnchorRestore(int anchorIndex, double offsetWithinRowDip) {
+    pendingAnchorIndex_ = anchorIndex;
+    pendingAnchorOffsetDip_ = offsetWithinRowDip;
+    if (viewportW_ < 2.0 || viewportH_ < 2.0) {
+        if (root_.ActualWidth() >= 2.0 && root_.ActualHeight() >= 2.0) {
+            viewportW_ = root_.ActualWidth();
+            viewportH_ = root_.ActualHeight();
+        }
+    }
+    tryApplyPendingAnchor();
+}
+
+void ImageGrid::tryApplyPendingAnchor() {
+    if (pendingAnchorIndex_ < 0 || !active_) return;
+    if (viewportW_ < 2.0 || viewportH_ < 2.0) return;
+    if (pendingAnchorIndex_ >= static_cast<int>(entries_.size())) { pendingAnchorIndex_ = -1; return; }
+    updateGeometry();
+    const double rowTop = kMargin + static_cast<double>(rowOf(pendingAnchorIndex_)) * rowStride_;
+    pendingAnchorIndex_ = -1;
+    const double target = std::clamp(rowTop + pendingAnchorOffsetDip_, 0.0, maxVerticalOffset());
+    updateStableAnchorFromOffset(target);
+    scroller_.ScrollToVerticalOffset(target);
+    layoutVisible();
+}
+
+int ImageGrid::visibleCellCount() const {
+    int n = 0;
+    for (const auto& c : cells_) {
+        if (c.button && c.button.Visibility() == Visibility::Visible) ++n;
+    }
+    return n;
 }
 
 } // namespace shijing::ui

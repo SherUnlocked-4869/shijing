@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidateSet('WarmSwitch','ColdOpen','FastFlip')][string]$Scenario = 'WarmSwitch',
     [ValidateRange(1, 1000)][int]$Samples = 100,
@@ -106,7 +106,7 @@ elseif ($Scenario -eq 'ColdOpen') {
             if (-not $ok) { $errorCount++ }
             $privateMiB = [Math]::Round($proc.PrivateMemorySize64 / 1MB, 1)
             $wsMiB = ''; try { $wsMiB = [Math]::Round($proc.PeakWorkingSet64 / 1MB, 1) } catch {}
-            Add-Row @{ scenario = 'ColdOpen'; sample = $i; cache_hit = 0; first_submit_ms = [Math]::Round($inapp,3); fit_visible_ms = [Math]::Round($wall,3); result = $(if($ok){'ok'}else{'error'}); wall_ms = [Math]::Round($wall,3); decode_ms = $st.frameDecodeMs; draw_ms = $st.rendererDrawMs; present_ms = $st.rendererPresentMs; private_mib = $privateMiB; working_set = $wsMiB; wrong_frame = $(if($ok){0}else{1}); notes = 'wall_ms 为进程启动到首帧状态可观测；fit_visible_ms 列记录该值；first_submit_ms 为应用内 BeginSelection→Present 成功' }
+            Add-Row @{ scenario = 'ColdOpen'; sample = $i; cache_hit = 0; first_submit_ms = [Math]::Round($inapp,3); fit_visible_ms = [Math]::Round($wall,3); result = $(if($ok){'ok'}else{'error'}); wall_ms = [Math]::Round($wall,3); decode_ms = $st.frameDecodeMs; draw_ms = $st.rendererDrawMs; present_ms = $st.rendererPresentMs; private_mib = $privateMiB; working_set = $wsMiB; wrong_frame = $(if($ok){0}else{1}); notes = "wall_ms 为进程启动到首帧状态可观测；fit_visible_ms 列记录该值；first_submit_ms 为应用内 BeginSelection→Present 成功；processToFirstFrameMs=$($st.processToFirstFrameMs)（应用内进程入口→首帧提交，ms）" }
         } finally { Close-ShijingApp $proc }
     }
 }

@@ -113,8 +113,14 @@ struct ImageMetadata {
     std::uint32_t sourceHeight = 0;
     ImageFormat format = ImageFormat::Unknown;
     int orientation = 1;
-    bool hasAlpha = false;
+    bool hasAlpha = false;          // 解码输出中实际存在 alpha < 255 的像素（readMetadata 为格式/容器估计）
     bool limitedPreview = false;
+    // ---- 动画信息（纯 C++ 字段，不依赖 WinUI/COM）----
+    // 仅 GIF / 动画 WebP / APNG 可能为 true；多页 TIFF、AVIF、HEIF 等按静图处理。
+    bool animated = false;          // 可播放帧数 > 1
+    std::uint32_t frameCount = 1;   // 可播放帧数；静图为 1
+    std::uint32_t frameIndex = 0;   // 本帧序号；kDefaultImageFrame(0xFFFFFFFF) 表示 APNG 默认图/海报
+    std::uint32_t frameDurationMs = 0; // 本帧建议显示时长（0 时长已归一为 100ms）；静图为 0
 };
 
 // 解码结果：BGRA8 预乘 alpha，像素内存归调用方所有。

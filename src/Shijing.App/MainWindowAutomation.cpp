@@ -2,6 +2,8 @@
 #include "MainWindow.h"
 
 #include <wincodec.h>
+#include <cmath>
+#include <cwchar>
 #include <fstream>
 #include <sstream>
 
@@ -145,6 +147,7 @@ void MainWindow::WriteAutomationState() {
         add(L"frameDecodeMs", std::to_wstring(renderer_.frame().decodeMs));
         add(L"frameOrientation", std::to_wstring(m.orientation));
         add(L"frameLimitedPreview", b(renderer_.frame().limitedPreview));
+        add(L"currentFrameBytes", std::to_wstring(renderer_.frame().pixels.size()));
     }
     add(L"quality", std::to_wstring(gate_.shownQuality()));
     add(L"scale", std::to_wstring(viewport_.scale()));
@@ -163,6 +166,8 @@ void MainWindow::WriteAutomationState() {
     add(L"rendererFrames", std::to_wstring(renderer_.renderCount()));
     add(L"rendererDrawMs", std::to_wstring(renderer_.lastDrawMs()));
     add(L"rendererPresentMs", std::to_wstring(renderer_.lastPresentMs()));
+    add(L"rendererRecoverCount", std::to_wstring(renderer_.recoverCount()));
+    add(L"rendererSimulatedLossCount", std::to_wstring(renderer_.simulatedLossCount()));
     add(L"gpuBytes", std::to_wstring(renderer_.gpuBytes()));
     add(L"prevEnabled", b(prevBtn_ && prevBtn_.IsEnabled()));
     add(L"nextEnabled", b(nextBtn_ && nextBtn_.IsEnabled()));
@@ -192,6 +197,12 @@ void MainWindow::WriteAutomationState() {
     add(L"dialogOpen", b(IsDialogOpen()));
     add(L"lastPresentLatencyMs", std::to_wstring(lastPresentLatencyMs_));
     add(L"prefetchInFlight", std::to_wstring(prefetchInFlight_.size()));
+    {
+        const auto prefetchStats = prefetchBudget_.stats();
+        add(L"prefetchReservedBytes", std::to_wstring(prefetchStats.currentBytes));
+        add(L"prefetchBudgetPeakBytes", std::to_wstring(prefetchStats.peakBytes));
+        add(L"prefetchBudgetRejected", std::to_wstring(prefetchStats.rejectedReservations));
+    }
     add(L"lastPresentCacheHit", b(lastPresentCacheHit_));
     add(L"firstFrameAtMs", std::to_wstring(firstFrameAtMs_));
     add(L"gridFocus", std::to_wstring(gridFocus_));
@@ -209,8 +220,128 @@ void MainWindow::WriteAutomationState() {
             add(L"canvasDipH", std::to_wstring(canvasHost_.ActualHeight()));
         }
     } catch (...) {}
-    add(L"frameCacheBytes", std::to_wstring(frameCacheBytes_));
+    add(L"frameCacheBytes", std::to_wstring(frameCache_.bytes()));
     add(L"thumbCacheCount", std::to_wstring(thumbSources_.size()));
+    {
+        bool diskEnabled = false;
+        bool diskReady = false;
+        std::uint64_t diskBytes = 0, diskEntries = 0, diskMax = 0;
+        shijing::cache::DiskThumbnailCache::Stats diskStats{};
+        if (thumbDiskCache_) {
+            diskReady = thumbDiskCache_->ready();
+            diskEnabled = diskReady && thumbDiskCache_->enabled();
+            diskBytes = thumbDiskCache_->usageBytes();
+            diskEntries = thumbDiskCache_->entryCount();
+            diskMax = thumbDiskCache_->maxBytes();
+            diskStats = thumbDiskCache_->stats();
+        }
+        add(L"diskCacheEnabled", b(diskEnabled));
+        add(L"diskCacheReady", b(diskReady));
+        add(L"diskCacheBytes", std::to_wstring(diskBytes));
+        add(L"diskCacheEntries", std::to_wstring(diskEntries));
+        add(L"diskCacheMaxBytes", std::to_wstring(diskMax));
+        add(L"diskCacheHits", std::to_wstring(diskStats.hits));
+        add(L"diskCacheMisses", std::to_wstring(diskStats.misses));
+        add(L"diskCachePuts", std::to_wstring(diskStats.puts));
+        add(L"diskCacheEvictions", std::to_wstring(diskStats.evictions));
+        add(L"diskCacheCorrupt", std::to_wstring(diskStats.corruptEntries));
+        add(L"diskCacheStaleTemps", std::to_wstring(diskStats.staleTempsRemoved));
+    }
+    // ---------- M2/M3 扩展状态（只新增字段，旧字段名保持） ----------
+    int favoriteOffline = 0;
+    std::wstring favNames, favOrder, favIds;
+    for (std::size_t i = 0; i < favorites_.size(); ++i) {
+        const auto& f = favorites_[i];
+        const std::wstring nm = f.alias.empty() ? fileNameOf(f.path) : f.alias;
+        if (i) { favNames += L"|"; favOrder += L"|"; favIds += L"|"; }
+        favNames += nm; favOrder += nm; favIds += std::to_wstring(f.id);
+        if (!isDirectoryPath(f.path)) ++favoriteOffline;
+    }
+    add(L"favoriteNames", favNames);
+    add(L"favoriteOrder", favOrder);
+    add(L"favoriteIds", favIds);
+    add(L"favoriteOfflineCount", std::to_wstring(favoriteOffline));
+    add(L"currentFolderOnline", b(!currentDir_.empty() && isDirectoryPath(currentDir_)));
+    add(L"sidebarWidth", std::to_wstring(sidebarWidthDip_));
+    add(L"sidebarActualWidth", std::to_wstring(sidebarHost_ ? sidebarHost_.ActualWidth() : 0.0));
+    add(L"sidebarGripVisible", b(sidebarGrip_ && sidebarGrip_.Visibility() == Visibility::Visible));
+    add(L"refreshCount", std::to_wstring(refreshCount_));
+    add(L"watcherRunning", b(watcher_.running()));
+    add(L"historyEnabled", b(settings_.historyEnabled));
+    add(L"historyEpoch", std::to_wstring(settings_.historyEpoch));
+    const int topIdx = grid_.topAnchorIndex();
+    add(L"gridVerticalOffset", std::to_wstring(grid_.verticalOffset()));
+    add(L"gridTopIndex", std::to_wstring(topIdx));
+    add(L"gridTopName", (topIdx >= 0 && topIdx < static_cast<int>(entries_.size())) ? entries_[static_cast<std::size_t>(topIdx)].name : L"");
+    add(L"gridTopOffset", std::to_wstring(grid_.topAnchorOffsetDip()));
+    add(L"gridVisibleCells", std::to_wstring(grid_.visibleCellCount()));
+    add(L"gridCellCount", std::to_wstring(grid_.cellCount()));
+    add(L"gridColumnWidthDip", std::to_wstring(grid_.targetColumnWidthDip()));
+    add(L"gridMaxOffset", std::to_wstring(grid_.maxVerticalOffset()));
+    add(L"gridFocusName", (gridFocus_ >= 0 && gridFocus_ < static_cast<int>(entries_.size())) ? entries_[static_cast<std::size_t>(gridFocus_)].name : L"");
+    add(L"compactLayout", b(compactLayout_));
+    add(L"modeToggleVisible", b(modeToggle_ && modeToggle_.Visibility() == Visibility::Visible));
+    add(L"bottomSecondaryVisible", b(infoBtn_ && infoBtn_.Visibility() == Visibility::Visible));
+    add(L"favoriteBtnVisible", b(favoriteBtn_ && favoriteBtn_.Visibility() == Visibility::Visible));
+    add(L"moreBtnVisible", b(moreBtn_ && moreBtn_.Visibility() == Visibility::Visible));
+    add(L"moreMenuOpen", b(moreMenuOpen_));
+    add(L"navControlsVisible", b(prevBtn_ && prevBtn_.Visibility() == Visibility::Visible && nextBtn_ && nextBtn_.Visibility() == Visibility::Visible));
+    add(L"zoomControlsVisible", b(zoomOutBtn_ && zoomOutBtn_.Visibility() == Visibility::Visible && zoomInBtn_ && zoomInBtn_.Visibility() == Visibility::Visible && zoomLabelBtn_ && zoomLabelBtn_.Visibility() == Visibility::Visible));
+    add(L"sidebarToggleVisible", b(sidebarToggleBtn_ && sidebarToggleBtn_.Visibility() == Visibility::Visible));
+    add(L"highContrast", b(highContrastActive_));
+    add(L"effectiveTheme", highContrastActive_ ? L"highcontrast" : (themeDark_ ? L"dark" : L"light"));
+    auto hexColor = [](winrt::Windows::UI::Color c) {
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"%02X%02X%02X%02X", static_cast<unsigned>(c.A), static_cast<unsigned>(c.R), static_cast<unsigned>(c.G), static_cast<unsigned>(c.B));
+        return std::wstring(buf);
+    };
+    add(L"palettePage", hexColor(palette_.page));
+    add(L"palettePrimary", hexColor(palette_.primary));
+    add(L"paletteAccent", hexColor(palette_.accent));
+    add(L"paletteCanvas", hexColor(palette_.canvas));
+    add(L"paletteSelected", hexColor(palette_.selected));
+    add(L"paletteCheckerA", hexColor(palette_.checkerA));
+    add(L"paletteCheckerB", hexColor(palette_.checkerB));
+    add(L"focusedAutomationName", FocusedAutomationName());
+    add(L"infoName", infoName_ ? std::wstring(infoName_.Text().c_str()) : L"");
+    add(L"infoIndex", infoIndex_ ? std::wstring(infoIndex_.Text().c_str()) : L"");
+    add(L"thumbPendingCount", std::to_wstring(thumbPending_.size()));
+    add(L"enumCompleteMs", std::to_wstring(enumCompleteAtMs_));
+    add(L"firstFrameAfterOpenMs", std::to_wstring((firstFrameAtMs_ > 0.0 && firstOpenAtMs_ > 0.0) ? firstFrameAtMs_ - firstOpenAtMs_ : -1.0));
+    add(L"processToWindowActivatedMs", std::to_wstring(shijing::ui::processToWindowActivatedMs()));
+    add(L"processToLoadedMs", std::to_wstring(processToLoadedMs_));
+    add(L"processToFirstFrameMs", std::to_wstring(processToFirstFrameMs_));
+    std::wstring hint = favEmptyHint_ ? std::wstring(favEmptyHint_.Text().c_str()) : L"";
+    for (auto& ch : hint) { if (ch == L'\n' || ch == L'\r') ch = L' '; }
+    add(L"sidebarHint", hint);
+    add(L"idleTrimCount", std::to_wstring(idleTrimCount_));
+    add(L"idleDelayMs", std::to_wstring(idleDelayMs_));
+    add(L"lastIdleTrimMs", std::to_wstring(lastIdleTrimAtMs_));
+    // ---------- M4 动画状态 ----------
+    add(L"animated", b(animated_));
+    add(L"animationLoaded", b(animationLoaded_));
+    add(L"animationProbePending", b(animProbePending_));
+    add(L"animationFrameCount", std::to_wstring(animationLoaded_ ? animInfo_.frameCount : 0));
+    add(L"animationFrameIndex", std::to_wstring(animationLoaded_ ? static_cast<long long>(animationFrame_) : -1LL));
+    add(L"animationPlaying", b(animationPlaying_));
+    add(L"animationLoopCount", std::to_wstring(animationLoaded_ ? animInfo_.loopCount : 0));
+    add(L"animationLoopsCompleted", std::to_wstring(animationLoopsCompleted_));
+    add(L"animationFrameDurationMs", std::to_wstring(animationLoaded_ ? AnimationFrameDurationMs() : 0));
+    std::wstring animFormat;
+    if (animationLoaded_) {
+        animFormat = animInfo_.format == shijing::ImageFormat::Png ? L"APNG" : shijing::formatDisplayName(animInfo_.format);
+    }
+    add(L"animationFormat", animFormat);
+    add(L"animationDefaultImageParticipates", b(animationLoaded_ && animInfo_.defaultImageParticipates));
+    add(L"animationFrameInFlight", b(animInFlight_));
+    add(L"animationInFlightFrame", std::to_wstring(animInFlight_ ? static_cast<long long>(animInFlightFrame_) : -1LL));
+    if (hasCurrentFrame_ && renderer_.hasFrame()) add(L"presentedFrameIndex", std::to_wstring(renderer_.frame().meta.frameIndex));
+    else add(L"presentedFrameIndex", L"-1");
+    const bool animButtons = animated_ && animationLoaded_ && !gridMode_ && !closed_;
+    add(L"animationPlayButtonVisible", b(animButtons && playPauseBtn_ && playPauseBtn_.Visibility() == Visibility::Visible));
+    add(L"animationPlayButtonName", animButtons ? (animationPlaying_ ? L"暂停动画" : L"播放动画") : L"");
+    add(L"animationQuickPlayButtonVisible", b(animButtons && quickPlayPauseBtn_ && quickPlayPauseBtn_.Visibility() == Visibility::Visible));
+    add(L"animationQuickPlayButtonName", animButtons ? (animationPlaying_ ? L"暂停动画" : L"播放动画") : L"");
     try { writeAllUtf8(std::filesystem::path(automationDir_) / L"state.txt", toUtf8(s)); } catch (...) {}
 }
 
@@ -272,6 +403,14 @@ void MainWindow::ExecuteAutomationCommand(int seq, const std::wstring& line) {
         }
         if (cmd == L"zoom_toggle") { double px = 0, py = 0; CenterPhysical(px, py); ToggleActualAt(px, py); CompleteAutomationCommand(seq, true, L""); return; }
         if (cmd == L"zoom_fit") { ResetFit(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"anim_toggle") { ToggleAnimationPlayback(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"anim_play") { AnimationPlay(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"anim_pause") { AnimationPause(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"anim_seek") {
+            const int frame = std::stoi(arg);
+            const bool ok = AnimationSeek(frame);
+            CompleteAutomationCommand(seq, ok, ok ? L"" : L"seek failed"); return;
+        }
         if (cmd == L"select") { SelectIndex(std::stoi(arg), true); CompleteAutomationCommand(seq, true, L""); return; }
         if (cmd == L"open_file") { OnFilesPicked({ arg }); CompleteAutomationCommand(seq, true, L""); return; }
         if (cmd == L"open_folder") { OpenFolder(arg, true); CompleteAutomationCommand(seq, true, L""); return; }
@@ -308,14 +447,142 @@ void MainWindow::ExecuteAutomationCommand(int seq, const std::wstring& line) {
         }
         if (cmd == L"clear_history") {
             if (!storeReady_) { CompleteAutomationCommand(seq, false, L"no storage"); return; }
-            std::string err; std::int64_t epoch = 0;
-            if (!store_.clearHistory(epochMs(), &epoch, &err)) { CompleteAutomationCommand(seq, false, L"clearHistory failed"); return; }
-            settings_.historyEpoch = epoch; historyOperationEpoch_ = epoch; settings_.lastBrowserFolderId.reset(); currentFolderId_ = -1; folderVisitDone_ = false;
-            RefreshSidebarData(); CompleteAutomationCommand(seq, true, L""); return;
+            ClearHistoryFromUi();
+            CompleteAutomationCommand(seq, true, L""); return;
         }
+        if (cmd == L"set_history") {
+            if (!storeReady_) { CompleteAutomationCommand(seq, false, L"no storage"); return; }
+            const bool on = arg == L"1";
+            if (arg != L"0" && arg != L"1") { CompleteAutomationCommand(seq, false, L"bad history flag"); return; }
+            SetHistoryEnabledFromUi(on);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_disk_cache") {
+            if (arg != L"0" && arg != L"1") { CompleteAutomationCommand(seq, false, L"bad disk cache flag"); return; }
+            if (!thumbDiskCache_ || !thumbDiskCache_->ready()) { CompleteAutomationCommand(seq, false, L"disk cache unavailable"); return; }
+            const bool ok = SetDiskCacheEnabledFromUi(arg == L"1");
+            CompleteAutomationCommand(seq, ok, ok ? L"" : L"disk cache unavailable"); return;
+        }
+        if (cmd == L"clear_thumb_cache") {
+            const bool ok = ClearThumbnailDiskCache();
+            CompleteAutomationCommand(seq, ok, ok ? L"" : L"disk cache unavailable"); return;
+        }
+        if (cmd == L"scan_thumb_cache") {
+            const bool ok = ScanThumbnailDiskCache();
+            CompleteAutomationCommand(seq, ok, ok ? L"" : L"disk cache unavailable"); return;
+        }
+        if (cmd == L"idle_trim_now") {
+            PerformIdleTrim();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_idle_ms") {
+            if (arg.empty()) { CompleteAutomationCommand(seq, false, L"missing idle ms"); return; }
+            const double ms = std::stod(arg);
+            if (!std::isfinite(ms) || ms < 0.0) { CompleteAutomationCommand(seq, false, L"bad idle ms"); return; }
+            idleDelayMs_ = ms;
+            lastInputActivityMs_ = steadyMs(); // 从命令生效时刻重新计时
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"relink_favorite") {
+            const auto sep = arg.find(L' ');
+            if (sep == std::wstring::npos) { CompleteAutomationCommand(seq, false, L"missing path"); return; }
+            const std::wstring sel = arg.substr(0, sep);
+            std::wstring newPath = arg.substr(sep + 1);
+            int idx = -1;
+            const bool numeric = !sel.empty() && sel.find_first_not_of(L"0123456789") == std::wstring::npos;
+            if (numeric) {
+                idx = std::stoi(sel);
+            } else {
+                for (std::size_t i = 0; i < favorites_.size(); ++i) {
+                    const auto name = favorites_[i].alias.empty() ? fileNameOf(favorites_[i].path) : favorites_[i].alias;
+                    const std::wstring prefix = name + L" ";
+                    if (arg.rfind(prefix, 0) == 0) { idx = static_cast<int>(i); newPath = arg.substr(prefix.size()); break; }
+                }
+            }
+            if (idx < 0 || idx >= static_cast<int>(favorites_.size())) { CompleteAutomationCommand(seq, false, L"favorite not found"); return; }
+            const bool ok = RelinkFavorite(favorites_[static_cast<std::size_t>(idx)], newPath);
+            CompleteAutomationCommand(seq, ok, ok ? L"" : L"relink failed"); return;
+        }
+        if (cmd == L"favorite_open" || cmd == L"rename_favorite") {
+            int idx = -1;
+            const bool numeric = !arg.empty() && arg.find_first_not_of(L"0123456789") == std::wstring::npos;
+            if (numeric) idx = std::stoi(arg);
+            else {
+                for (std::size_t i = 0; i < favorites_.size(); ++i) {
+                    const auto name = favorites_[i].alias.empty() ? fileNameOf(favorites_[i].path) : favorites_[i].alias;
+                    if (name == arg) { idx = static_cast<int>(i); break; }
+                }
+            }
+            if (idx < 0 || idx >= static_cast<int>(favorites_.size())) { CompleteAutomationCommand(seq, false, L"favorite not found"); return; }
+            if (cmd == L"favorite_open") OpenFolderFromSidebar(favorites_[static_cast<std::size_t>(idx)]);
+            else OpenRenameFavorite(favorites_[static_cast<std::size_t>(idx)]);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"favorite_reorder") {
+            std::wistringstream iss(arg); int from = -1, to = -1; iss >> from >> to;
+            if (from < 0 || from >= static_cast<int>(favorites_.size())) { CompleteAutomationCommand(seq, false, L"bad from index"); return; }
+            if (iss.fail()) { CompleteAutomationCommand(seq, false, L"bad target index"); return; }
+            ReorderFavoriteTo(favorites_[static_cast<std::size_t>(from)].id, to);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"sidebar_resize") {
+            const double dip = std::stod(arg);
+            SetSidebarWidthDip(dip, true);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"watcher_overflow") { OnWatcherEvent(true); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"grid_scroll_to") {
+            if (!gridMode_) { CompleteAutomationCommand(seq, false, L"not in grid"); return; }
+            grid_.setVerticalOffset(std::stod(arg));
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"grid_column_wheel") {
+            if (!gridMode_) { CompleteAutomationCommand(seq, false, L"not in grid"); return; }
+            grid_.adjustTargetColumnWidthByWheel(std::stod(arg));
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"grid_open") {
+            const int idx = std::stoi(arg);
+            if (idx < 0 || idx >= static_cast<int>(entries_.size())) { CompleteAutomationCommand(seq, false, L"bad index"); return; }
+            OnGridOpen(idx);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"sort") {
+            std::wistringstream iss(arg); std::wstring field, desc; iss >> field >> desc;
+            shijing::SortSpec spec{};
+            if (field == L"modified") spec.field = shijing::SortField::Modified;
+            else if (field == L"size") spec.field = shijing::SortField::Size;
+            else if (field == L"name") spec.field = shijing::SortField::Name;
+            else { CompleteAutomationCommand(seq, false, L"bad sort field"); return; }
+            spec.descending = (desc == L"desc" || desc == L"1");
+            SetSort(spec);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"set_high_contrast") {
+            if (arg != L"0" && arg != L"1") { CompleteAutomationCommand(seq, false, L"bad flag"); return; }
+            highContrastSim_ = (arg == L"1");
+            ApplyThemeToUi();
+            if (dialogOpen_ && dialogKind_ == DialogKind::Settings) BuildSettingsDialog();
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"tab") {
+            const bool backward = arg.find(L"shift") != std::wstring::npos;
+            if (IsDialogOpen()) MoveFocusInDialog(backward);
+            else MoveFocusByTab(backward);
+            CompleteAutomationCommand(seq, true, L""); return;
+        }
+        if (cmd == L"focus_main") { FocusMain(); CompleteAutomationCommand(seq, true, L""); return; }
+        if (cmd == L"more_open") { ShowMoreMenu(moreBtn_); CompleteAutomationCommand(seq, true, L""); return; }
         if (cmd == L"resize") {
             std::wistringstream iss(arg); int w = 1160, h = 720; iss >> w >> h;
-            try { AppWindow().Resize(winrt::Windows::Graphics::SizeInt32{ w, h }); } catch (...) {}
+            // 自动化参数是 DIP；AppWindow.Resize 接收物理像素，按 XAML 栅格化缩放换算。
+            double dpi = 1.0;
+            try { if (root_.XamlRoot()) dpi = root_.XamlRoot().RasterizationScale(); } catch (...) {}
+            if (dpi <= 0.0) dpi = 1.0;
+            try {
+                AppWindow().Resize(winrt::Windows::Graphics::SizeInt32{
+                    static_cast<int>(std::lround(w * dpi)), static_cast<int>(std::lround(h * dpi)) });
+            } catch (...) {}
             CompleteAutomationCommand(seq, true, L""); return;
         }
         if (cmd == L"capture") {
@@ -326,6 +593,17 @@ void MainWindow::ExecuteAutomationCommand(int seq, const std::wstring& line) {
         if (cmd == L"capture_canvas") {
             const bool ok = !arg.empty() && renderer_.saveSnapshotPng(arg);
             CompleteAutomationCommand(seq, ok, ok ? L"" : L"canvas snapshot failed");
+            return;
+        }
+        if (cmd == L"renderer_device_lost") {
+            if (!hasCurrentFrame_ || !renderer_.hasFrame()) { CompleteAutomationCommand(seq, false, L"no frame"); return; }
+            if (!rendererAttached_ || !renderer_.attached()) { CompleteAutomationCommand(seq, false, L"renderer not attached"); return; }
+            if (!renderer_.simulateDeviceLossForTest()) { CompleteAutomationCommand(seq, false, L"simulate device loss not armed"); return; }
+            const std::uint64_t consumedBefore = renderer_.simulatedLossCount();
+            RenderCanvasNow();
+            if (rendererFailed_) { CompleteAutomationCommand(seq, false, L"renderer recovery failed"); return; }
+            if (renderer_.simulatedLossCount() <= consumedBefore) { CompleteAutomationCommand(seq, false, L"loss not consumed by render"); return; }
+            CompleteAutomationCommand(seq, true, L"");
             return;
         }
         if (cmd == L"quit") {

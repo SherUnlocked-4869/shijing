@@ -44,7 +44,7 @@
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <MultiProcessorCompilation>false</MultiProcessorCompilation>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);$(MSBuildProjectDirectory)\..\Shijing.Core\include;$(MSBuildProjectDirectory)\..\Shijing.Storage;$(MSBuildProjectDirectory)\..\..\third_party\sqlite;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);$(MSBuildProjectDirectory)\..\Shijing.Core\include;$(MSBuildProjectDirectory)\..\Shijing.Storage;$(MSBuildProjectDirectory)\..\Shijing.Cache\include;$(MSBuildProjectDirectory)\..\..\third_party\sqlite;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -62,10 +62,12 @@
     <Link><EnableCOMDATFolding>true</EnableCOMDATFolding><OptimizeReferences>true</OptimizeReferences><GenerateDebugInformation>true</GenerateDebugInformation></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <Manifest Include="app.manifest" />
     <ClCompile Include="**\*.cpp" />
     <ClCompile Update="pch.cpp"><PrecompiledHeader>Create</PrecompiledHeader></ClCompile>
     <ClCompile Update="Imaging\WicDecoder.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\Shijing.Core\src\*.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="..\Shijing.Cache\src\*.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\Shijing.Storage\LibraryStore.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="..\..\third_party\sqlite\sqlite3.c"><CompileAs>CompileAsC</CompileAs><PrecompiledHeader>NotUsing</PrecompiledHeader><WarningLevel>TurnOffAllWarnings</WarningLevel><SDLCheck>false</SDLCheck></ClCompile>
     <ClInclude Include="**\*.h" />

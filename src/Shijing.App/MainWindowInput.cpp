@@ -11,6 +11,7 @@ using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Input;
 using namespace winrt::Microsoft::UI::Xaml::Media;
+using namespace winrt::Microsoft::UI::Xaml::Automation;
 using namespace winrt::Windows::Foundation;
 using namespace winrt::Windows::Storage;
 using namespace shijing::ui;
@@ -21,6 +22,23 @@ std::wstring sortLabelText(shijing::SortSpec spec) {
     if (spec.field == shijing::SortField::Modified) return spec.descending ? L"修改时间 ↓" : L"修改时间 ↑";
     if (spec.field == shijing::SortField::Size) return spec.descending ? L"大小 ↓" : L"大小 ↑";
     return spec.descending ? L"名称 ↓" : L"名称 ↑";
+}
+// 按可视树顺序收集可交互控件（可见、启用、IsTabStop）；折叠分支整体跳过，不进入控件的模板内部。
+void CollectFocusablesRec(const DependencyObject& node, std::vector<Control>& out) {
+    if (!node) return;
+    if (auto ui = node.try_as<UIElement>()) {
+        try { if (ui.Visibility() != Visibility::Visible) return; } catch (...) { return; }
+    }
+    if (auto control = node.try_as<Control>()) {
+        try {
+            if (control.IsTabStop() && control.IsEnabled()) out.push_back(control);
+            if (control.IsTabStop()) return; // Button/TextBox/ToggleSwitch 等内容不作为独立 Tab 停靠点
+        } catch (...) { return; }
+    }
+    const int count = VisualTreeHelper::GetChildrenCount(node);
+    for (int i = 0; i < count; ++i) {
+        CollectFocusablesRec(VisualTreeHelper::GetChild(node, i), out);
+    }
 }
 } // namespace
 
@@ -40,6 +58,7 @@ void MainWindow::CenterPhysical(double& px, double& py) const {
 
 void MainWindow::OnCanvasWheel(const IInspectable&, PointerRoutedEventArgs const& e) {
     if (!CanInteractWithFrame() || !renderer_.hasFrame()) return;
+    NoteUserActivity();
     auto pt = e.GetCurrentPoint(canvasInput_);
     auto props = pt.Properties();
     if (props.IsHorizontalMouseWheel()) return;
@@ -56,6 +75,7 @@ void MainWindow::OnCanvasWheel(const IInspectable&, PointerRoutedEventArgs const
 
 void MainWindow::ZoomBy(double factor, double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage() || factor <= 0.0) return;
+    NoteUserActivity();
     if (detailFailed_) { detailFailed_ = false; }
     viewport_.zoomBy(factor, px, py);
     if (std::abs(viewport_.scale() - 1.0) < 0.004) viewport_.snapAt100();
@@ -68,6 +88,7 @@ void MainWindow::ZoomBy(double factor, double px, double py) {
 
 void MainWindow::ZoomTo(double scale, double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage()) return;
+    NoteUserActivity();
     if (detailFailed_) detailFailed_ = false;
     viewport_.zoomTo(scale, px, py);
     if (std::abs(viewport_.scale() - 1.0) < 0.004) viewport_.snapAt100();
@@ -80,6 +101,7 @@ void MainWindow::ZoomTo(double scale, double px, double py) {
 
 void MainWindow::ResetFit() {
     if (closed_ || gridMode_ || !hasCurrentFrame_ || loadingTarget_ || rendererFailed_ || !viewport_.hasImage()) return;
+    NoteUserActivity();
     viewport_.fit();
     RenderCanvasNow();
     UpdateZoomUi();
@@ -89,6 +111,7 @@ void MainWindow::ResetFit() {
 
 void MainWindow::ToggleActualAt(double px, double py) {
     if (!CanInteractWithFrame() || !viewport_.hasImage()) return;
+    NoteUserActivity();
     if (!viewport_.fitMode() && viewport_.at100()) {
         ResetFit();
     } else {
@@ -98,6 +121,7 @@ void MainWindow::ToggleActualAt(double px, double py) {
 
 void MainWindow::OnCanvasPointerPressed(const IInspectable&, PointerRoutedEventArgs const& e) {
     if (!CanInteractWithFrame()) return;
+    NoteUserActivity();
     const auto pt = e.GetCurrentPoint(canvasInput_);
     const auto pos = pt.Position();
     const auto type = e.Pointer().PointerDeviceType();
@@ -130,6 +154,7 @@ void MainWindow::OnCanvasPointerMoved(const IInspectable&, PointerRoutedEventArg
     if (QuickLook()) ShowQuickBar(false);
     if (dragging_ && e.Pointer().PointerId() == dragPointerId_) {
         if (!CanInteractWithFrame()) { dragging_ = false; return; }
+        NoteUserActivity();
         const auto pt = e.GetCurrentPoint(canvasInput_);
         double px = 0, py = 0;
         if (CanvasToPhysical(pt.Position(), px, py)) {
@@ -143,11 +168,13 @@ void MainWindow::OnCanvasPointerMoved(const IInspectable&, PointerRoutedEventArg
         return;
     }
     if (touchTracking_ && e.Pointer().PointerId() == touchPointerId_) {
+        NoteUserActivity();
         touchLast_ = e.GetCurrentPoint(canvasInput_).Position();
     }
 }
 
 void MainWindow::OnCanvasPointerReleased(const IInspectable&, PointerRoutedEventArgs const& e) {
+    NoteUserActivity();
     const auto pid = e.Pointer().PointerId();
     if (dragging_ && pid == dragPointerId_) {
         dragging_ = false;
@@ -172,6 +199,7 @@ void MainWindow::OnCanvasPointerCanceled(const IInspectable&, PointerRoutedEvent
 
 void MainWindow::OnCanvasDoubleTapped(const IInspectable&, DoubleTappedRoutedEventArgs const& e) {
     if (!CanInteractWithFrame()) return;
+    NoteUserActivity();
     double px = 0, py = 0;
     if (!CanvasToPhysical(e.GetPosition(canvasInput_), px, py)) return;
     ToggleActualAt(px, py);
@@ -194,6 +222,7 @@ void MainWindow::SetGridMode(bool grid) {
     if (gridMode_ == grid) return;
     if (grid && !entriesComplete_) { ShowToast(L"正在读取文件夹，请稍候…"); return; }
     if (grid && currentDir_.empty()) { ShowToast(L"先打开一个文件夹，再使用网格浏览"); return; }
+    NoteUserActivity();
     gridMode_ = grid;
     if (gridMode_) {
         dragging_ = false;
@@ -201,9 +230,14 @@ void MainWindow::SetGridMode(bool grid) {
         gridFocus_ = selectedIndex_ >= 0 ? selectedIndex_ : (entries_.empty() ? -1 : 0);
         if (quickBar_) quickBar_.Visibility(Visibility::Collapsed);
         quickBarShown_ = false;
+        ResetAnimationState(); // 进入网格：停止定时器/在途动画 job 并清空动画状态
         RefreshListWidgets();
     }
     UpdateAllUi();
+    if (!gridMode_ && selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(entries_.size())) {
+        // 离开网格回到单图：按当前项重新初始化解码/动画（进入网格时动画状态已清空）。
+        BeginSelection(entries_[static_cast<std::size_t>(selectedIndex_)], selectedIndex_);
+    }
     if (gridMode_) {
         auto weak = get_weak();
         dispatcher_.TryEnqueue([weak]() {
@@ -230,11 +264,13 @@ void MainWindow::SetGridMode(bool grid) {
 
 void MainWindow::OnGridOpen(int index) {
     if (index < 0 || index >= static_cast<int>(entries_.size())) return;
+    NoteUserActivity();
     const bool same = (index == selectedIndex_);
     gridFocus_ = index;
     gridMode_ = false;
     UpdateAllUi();
     if (same) {
+        BeginSelection(entries_[index], index);
         auto weak = get_weak();
         dispatcher_.TryEnqueue([weak]() {
             if (auto self = weak.get()) { self->OnCanvasMetricsChanged(); self->RenderCanvasNow(); self->FocusMain(); }
@@ -261,6 +297,7 @@ void MainWindow::UpdateGridHeader() {
 void MainWindow::MoveGridFocus(shijing::NavKey key, bool vertical) {
     const int n = static_cast<int>(entries_.size());
     if (n <= 0) return;
+    NoteUserActivity();
     int cur = gridFocus_;
     if (cur < 0 || cur >= n) cur = selectedIndex_ >= 0 ? selectedIndex_ : 0;
     const int cols = std::max(1, grid_.columns());
@@ -275,6 +312,7 @@ void MainWindow::MoveGridFocus(shijing::NavKey key, bool vertical) {
     gridFocus_ = next;
     grid_.setCurrent(next, true);
     grid_.focusCurrent();
+    UpdateInfoPanel();
 }
 
 void MainWindow::SetSort(shijing::SortSpec spec) {
@@ -286,6 +324,16 @@ void MainWindow::SetSort(shijing::SortSpec spec) {
     const auto oldFocusOpt = (gridFocus_ >= 0 && gridFocus_ < static_cast<int>(entries_.size()))
         ? std::optional<shijing::FileEntry>(entries_[static_cast<std::size_t>(gridFocus_)]) : std::nullopt;
     const double oldOffset = gridMode_ ? grid_.verticalOffset() : 0.0;
+    // 排序前记录顶部可见锚点的相对路径与行内偏移；排序后按新顺序定位同一项，锚点优先于当前项。
+    std::wstring anchorRel;
+    double anchorWithin = 0.0;
+    if (gridMode_) {
+        const int anchorIdx = grid_.topAnchorIndex();
+        if (anchorIdx >= 0 && anchorIdx < static_cast<int>(entries_.size())) {
+            anchorRel = entries_[static_cast<std::size_t>(anchorIdx)].revision.relativePath;
+            anchorWithin = grid_.topAnchorOffsetDip();
+        }
+    }
     sort_ = spec;
     shijing::sortEntries(entries_, sort_);
     if (oldSelOpt) {
@@ -309,9 +357,14 @@ void MainWindow::SetSort(shijing::SortSpec spec) {
     gridFocus_ = selectedIndex_ >= 0 ? selectedIndex_ : gridFocus_;
     RefreshListWidgets();
     if (gridMode_) {
-        grid_.setVerticalOffset(oldOffset);
         grid_.relayout();
-        grid_.ensureVisible(gridFocus_);
+        const int newAnchor = anchorRel.empty() ? -1 : shijing::findByRelativePath(entries_, anchorRel);
+        if (newAnchor >= 0) grid_.restoreAnchor(newAnchor, anchorWithin);
+        else {
+            grid_.setVerticalOffset(oldOffset);
+            grid_.ensureVisible(gridFocus_);
+        }
+        grid_.setCurrent(gridFocus_, false);
     }
     UpdateAllUi();
     NextOperationMs();
@@ -332,6 +385,74 @@ bool MainWindow::IsTextEditingFocus() const {
 
 bool MainWindow::IsDialogOpen() const {
     return dialogOpen_;
+}
+
+std::wstring MainWindow::FocusedAutomationName() const {
+    try {
+        if (!root_ || !root_.XamlRoot()) return L"";
+        const auto focused = FocusManager::GetFocusedElement(root_.XamlRoot());
+        if (!focused) return L"";
+        if (auto fe = focused.try_as<FrameworkElement>()) {
+            return std::wstring(AutomationProperties::GetName(fe).c_str());
+        }
+    } catch (...) {}
+    return L"";
+}
+
+bool MainWindow::MoveFocusByTab(bool backward) {
+    try {
+        if (!root_ || !root_.XamlRoot()) return false;
+        // 自行按可视树顺序在可交互控件间循环（与真实 Tab 一致），确保可预测且不会跳到不可见分支。
+        std::vector<Control> list;
+        CollectFocusablesRec(root_, list);
+        if (list.empty()) return false;
+        const auto focused = FocusManager::GetFocusedElement(root_.XamlRoot());
+        int current = -1;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (focused && focused == list[i]) { current = static_cast<int>(i); break; }
+        }
+        const int n = static_cast<int>(list.size());
+        int next = 0;
+        if (current < 0) next = backward ? n - 1 : 0;
+        else next = (current + (backward ? -1 : 1) + n) % n;
+        try { list[static_cast<std::size_t>(next)].Focus(FocusState::Programmatic); } catch (...) {}
+        return true;
+    } catch (...) { return false; }
+}
+
+void MainWindow::MoveFocusInDialog(bool backward) {
+    try {
+        if (!dialogOpen_ || !dialogCard_ || !root_ || !root_.XamlRoot()) return;
+        std::vector<Control> list;
+        CollectFocusablesRec(dialogCard_, list);
+        if (list.empty()) return;
+        const auto focused = FocusManager::GetFocusedElement(root_.XamlRoot());
+        int current = -1;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (focused && focused == list[i]) { current = static_cast<int>(i); break; }
+        }
+        int next = 0;
+        if (current >= 0) next = (current + (backward ? -1 : 1) + static_cast<int>(list.size())) % static_cast<int>(list.size());
+        else next = backward ? static_cast<int>(list.size()) - 1 : 0;
+        try { list[static_cast<std::size_t>(next)].Focus(FocusState::Programmatic); } catch (...) {}
+    } catch (...) {}
+}
+
+void MainWindow::FocusFirstInDialog() {
+    auto weak = get_weak();
+    dispatcher_.TryEnqueue([weak]() {
+        if (auto self = weak.get()) {
+            if (!self->dialogOpen_ || !self->dialogCard_) return;
+            try {
+                std::vector<Control> list;
+                CollectFocusablesRec(self->dialogCard_, list);
+                if (!list.empty()) { list.front().Focus(FocusState::Programmatic); return; }
+                // 对话框刚打开时模板/可视子树可能尚未生成：短暂重试，避免焦点留在主界面。
+                if (++self->dialogFocusTries_ > 30) return;
+                if (self->dialogFocusTimer_) { self->dialogFocusTimer_.Stop(); self->dialogFocusTimer_.Start(); }
+            } catch (...) {}
+        }
+    });
 }
 
 void MainWindow::FocusMain() {
@@ -355,15 +476,33 @@ void MainWindow::OnPreviewKeyDown(const IInspectable&, KeyRoutedEventArgs const&
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (IsDialogOpen()) {
         if (key == winrt::Windows::System::VirtualKey::Escape) { CloseDialog(); e.Handled(true); }
+        else if (key == winrt::Windows::System::VirtualKey::Tab) { MoveFocusInDialog(shift); e.Handled(true); }
         return;
     }
+    if (key == winrt::Windows::System::VirtualKey::Tab) { if (HandleKey(key, ctrl, shift, alt)) e.Handled(true); return; }
     if (IsTextEditingFocus()) return;
     if (HandleKey(key, ctrl, shift, alt)) e.Handled(true);
 }
 
 bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bool shift, bool alt) {
     if (closed_) return false;
+    NoteUserActivity();
     auto consume = [&]() { if (QuickLook() && key != winrt::Windows::System::VirtualKey::Escape) ShowQuickBar(false); return true; };
+
+    // Tab/Shift+Tab：对话框内只在对话框控件之间循环（不逃逸到主界面）；主界面走 XAML 焦点引擎。
+    if (key == winrt::Windows::System::VirtualKey::Tab) {
+        if (IsDialogOpen()) MoveFocusInDialog(shift);
+        else MoveFocusByTab(shift);
+        return true;
+    }
+    if (key == winrt::Windows::System::VirtualKey::Escape) {
+        if (IsDialogOpen()) { CloseDialog(); return true; }
+        if (moreMenuOpen_) {
+            try { if (moreFlyout_) moreFlyout_.Hide(); } catch (...) {}
+            moreMenuOpen_ = false;
+            return true;
+        }
+    }
 
     if (ctrl && !alt && key == winrt::Windows::System::VirtualKey::O) {
         if (shift) OpenFolderPicker(); else OpenImagePicker();
@@ -395,6 +534,14 @@ bool MainWindow::HandleKey(winrt::Windows::System::VirtualKey key, bool ctrl, bo
             default: break;
         }
         return false;
+    }
+
+    if (key == winrt::Windows::System::VirtualKey::Space) {
+        // 单图/快看：动画存在时 Space 播放/暂停；对话框/文本编辑聚焦时不触发。
+        if (IsDialogOpen() || IsTextEditingFocus()) return false;
+        if (!animated_ || !animationLoaded_) return false;
+        ToggleAnimationPlayback();
+        return consume();
     }
 
     const int vk = static_cast<int>(key);
@@ -454,7 +601,8 @@ void MainWindow::OpenImagePicker() {
     }
 }
 
-void MainWindow::OpenFolderPicker() {
+// 独立的目录选择回调：打开文件夹、重新关联收藏等流程各自传入回调，不共用 OnFolderPicked。
+void MainWindow::PickFolderThen(std::function<void(const std::wstring&)> onPicked) {
     try {
         winrt::Windows::Storage::Pickers::FolderPicker picker;
         picker.SuggestedStartLocation(winrt::Windows::Storage::Pickers::PickerLocationId::PicturesLibrary);
@@ -466,17 +614,21 @@ void MainWindow::OpenFolderPicker() {
         }
         auto weak = get_weak();
         auto queue = dispatcher_;
-        picker.PickSingleFolderAsync().Completed([weak, queue](IAsyncOperation<StorageFolder> const& op, AsyncStatus status) {
+        picker.PickSingleFolderAsync().Completed([weak, queue, onPicked = std::move(onPicked)](IAsyncOperation<StorageFolder> const& op, AsyncStatus status) {
             if (status != AsyncStatus::Completed) return;
             std::wstring dir;
             try { if (auto folder = op.GetResults()) dir = folder.Path().c_str(); } catch (...) {}
-            queue.TryEnqueue([weak, dir = std::move(dir)]() {
-                if (auto self = weak.get()) self->OnFolderPicked(dir);
+            queue.TryEnqueue([weak, dir = std::move(dir), onPicked]() {
+                if (auto self = weak.get()) onPicked(dir);
             });
         });
     } catch (...) {
         ShowToast(L"无法打开文件夹选择器");
     }
+}
+
+void MainWindow::OpenFolderPicker() {
+    PickFolderThen([this](const std::wstring& dir) { OnFolderPicked(dir); });
 }
 
 void MainWindow::OnFilesPicked(const std::vector<std::wstring>& files) {
@@ -601,6 +753,7 @@ void MainWindow::ToggleFullscreen() {
 }
 
 void MainWindow::ToggleInfo() {
+    NoteUserActivity();
     infoVisible_ = !infoVisible_;
     if (infoPanel_) infoPanel_.Visibility(infoVisible_ ? Visibility::Visible : Visibility::Collapsed);
     if (infoVisible_) UpdateInfoPanel();
@@ -609,7 +762,11 @@ void MainWindow::ToggleInfo() {
 
 void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
     if (!anchor) return;
+    NoteUserActivity();
     MenuFlyout flyout;
+    moreFlyout_ = flyout;
+    moreMenuOpen_ = true;
+    flyout.Closed([this](auto&&, auto&&) { moreMenuOpen_ = false; });
     auto openImage = makeMenuItem(L"打开图片…", L"\uE8E5");
     openImage.Click([this](auto&&, auto&&) { OpenImagePicker(); });
     flyout.Items().Append(openImage);
@@ -626,13 +783,31 @@ void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
     auto refresh = makeMenuItem(L"刷新文件夹", L"\uE72C");
     refresh.Click([this](auto&&, auto&&) { OnRefreshCommand(); });
     flyout.Items().Append(refresh);
+    auto sidebarItem = makeMenuItem(sidebarOpen_ ? L"隐藏侧栏" : L"显示侧栏", L"\uE700");
+    sidebarItem.Click([this](auto&&, auto&&) { ToggleSidebar(); });
+    flyout.Items().Append(sidebarItem);
+    auto gridItem = makeMenuItem(gridMode_ ? L"单图视图" : L"网格视图", gridMode_ ? L"\uE8B9" : L"\uE80A");
+    gridItem.Click([this](auto&&, auto&&) { SetGridMode(!gridMode_); });
+    flyout.Items().Append(gridItem);
     flyout.Items().Append(MenuFlyoutSeparator{});
+    if (animated_ && animationLoaded_) {
+        auto animItem = makeMenuItem(animationPlaying_ ? L"暂停动画" : L"播放动画", animationPlaying_ ? L"\uE769" : L"\uE768");
+        animItem.Click([this](auto&&, auto&&) { ToggleAnimationPlayback(); });
+        flyout.Items().Append(animItem);
+        flyout.Items().Append(MenuFlyoutSeparator{});
+    }
     auto info = makeMenuItem(infoVisible_ ? L"隐藏图片信息" : L"显示图片信息", L"\uE946");
     info.Click([this](auto&&, auto&&) { ToggleInfo(); });
     flyout.Items().Append(info);
     auto full = makeMenuItem(fullscreen_ ? L"退出全屏" : L"进入全屏", L"\uE740");
     full.Click([this](auto&&, auto&&) { ToggleFullscreen(); });
     flyout.Items().Append(full);
+    auto fitItem = makeMenuItem(L"适应窗口", L"\uE9A6");
+    fitItem.Click([this](auto&&, auto&&) { ResetFit(); });
+    flyout.Items().Append(fitItem);
+    auto actualItem = makeMenuItem(L"实际大小 (100%)", L"\uE8A3");
+    actualItem.Click([this](auto&&, auto&&) { double px = 0, py = 0; CenterPhysical(px, py); ToggleActualAt(px, py); });
+    flyout.Items().Append(actualItem);
     auto settings = makeMenuItem(L"设置", L"\uE713");
     settings.Click([this](auto&&, auto&&) { OpenSettings(); });
     flyout.Items().Append(settings);
@@ -648,4 +823,3 @@ void MainWindow::ShowMoreMenu(const FrameworkElement& anchor) {
     flyout.ShowAt(anchor);
     if (QuickLook() && quickBarTimer_) quickBarTimer_.Stop();
 }
-

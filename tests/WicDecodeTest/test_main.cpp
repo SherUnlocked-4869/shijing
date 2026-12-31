@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -172,6 +173,59 @@ DecodeOptions Opt(const std::wstring& path, DecodeQuality q, std::uint32_t tw = 
     o.maxOutputPixels = budget;
     o.allowLimitedPreview = allowLimited;
     return o;
+}
+
+// ---- M4 多格式/动画测试辅助 -------------------------------------------------
+Bgra AtSafe(const DecodedFrame& f, std::uint32_t x, std::uint32_t y) {
+    if (x >= f.meta.width || y >= f.meta.height || f.stride < f.meta.width * 4 ||
+        f.pixels.size() < static_cast<std::size_t>(f.stride) * f.meta.height) {
+        return {0, 0, 0, 0};
+    }
+    return At(f, x, y);
+}
+
+void ExpectPx(Harness& h, const DecodedFrame& f, std::uint32_t x, std::uint32_t y, Bgra expected, int tol,
+              const std::string& name) {
+    if (x >= f.meta.width || y >= f.meta.height || f.stride < f.meta.width * 4 ||
+        f.pixels.size() < static_cast<std::size_t>(f.stride) * f.meta.height) {
+        h.Check(false, name, "pixel (" + std::to_string(x) + "," + std::to_string(y) + ") outside decoded frame");
+        return;
+    }
+    const Bgra got = At(f, x, y);
+    h.Check(MaxDiff(got, expected) <= tol, name,
+            "got " + Px(got) + " expected " + Px(expected) + " tol " + std::to_string(tol));
+}
+
+DecodeOptions FrameOpt(const std::wstring& path, DecodeQuality q, std::uint32_t frameIndex,
+                       std::uint32_t tw = 0, std::uint32_t th = 0, std::uint64_t budget = 64'000'000,
+                       bool allowLimited = true) {
+    DecodeOptions o = Opt(path, q, tw, th, budget, allowLimited);
+    o.frameIndex = frameIndex;
+    return o;
+}
+
+std::string AnimSummary(const AnimationInfo& a) {
+    std::string s = "animated=" + std::to_string(a.isAnimated) + " frames=" + std::to_string(a.frameCount) +
+                    " canvas=" + std::to_string(a.canvasWidth) + "x" + std::to_string(a.canvasHeight) +
+                    " loop=" + std::to_string(a.loopCount) + " defaultParticipates=" +
+                    std::to_string(a.defaultImageParticipates) + " totalMs=" + std::to_string(a.totalDurationMs) +
+                    " durations=";
+    for (std::uint32_t d : a.frameDurationsMs) s += std::to_string(d) + ",";
+    return s;
+}
+
+bool DurationsAre(const AnimationInfo& a, std::initializer_list<std::uint32_t> expected) {
+    if (a.frameDurationsMs.size() != expected.size()) return false;
+    std::size_t i = 0;
+    for (std::uint32_t d : expected) {
+        if (a.frameDurationsMs[i++] != d) return false;
+    }
+    return true;
+}
+
+bool SamePixels(const DecodedFrame& a, const DecodedFrame& b) {
+    return a.stride == b.stride && a.meta.width == b.meta.width && a.meta.height == b.meta.height &&
+           a.pixels == b.pixels;
 }
 
 constexpr std::uint32_t kOrientW = 640;
@@ -801,6 +855,810 @@ void TestErrors(Harness& h, const std::wstring& dir) {
     }
 }
 
+// ===========================================================================
+// M4：多格式静图 + 动画（GIF / 动画 WebP / APNG）
+// ===========================================================================
+
+void TestStaticFormats(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 static formats: BMP/GIF/TIFF/ICO/WebP/AVIF/HEIC (content sniffing) ==\n";
+    struct PC {
+        const wchar_t* file;
+        ImageFormat fmt;
+    };
+    const PC pcs[] = {
+        {L"sample.bmp", ImageFormat::Bmp},    {L"sample.gif", ImageFormat::Gif},
+        {L"sample.tiff", ImageFormat::Tiff},  {L"sample.ico", ImageFormat::Ico},
+        {L"sample.webp", ImageFormat::WebP},  {L"sample.avif", ImageFormat::Avif},
+        {L"sample.heic", ImageFormat::Heif},  {L"anim_gif.gif", ImageFormat::Gif},
+        {L"anim_webp.webp", ImageFormat::WebP}, {L"anim_apng.png", ImageFormat::Png},
+        {L"alpha.webp", ImageFormat::WebP},   {L"truncated.bmp", ImageFormat::Bmp},
+        {L"orient_tiff_6.tiff", ImageFormat::Tiff}, {L"orient_webp_6.webp", ImageFormat::WebP},
+    };
+    for (const auto& c : pcs) {
+        ViewerError e;
+        e.code = ViewerError::Code::DecodeFailed;
+        const ImageFormat f = probeFormat(Fix(dir, c.file), &e);
+        h.Check(f == c.fmt && e.code == ViewerError::Code::None, std::string("m4-probe/") + Narrow(c.file) + " -> " + FormatName(c.fmt),
+                "got " + FormatName(f));
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.bmp"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.format == ImageFormat::Bmp &&
+                    o.frame.meta.orientation == 1 && !o.frame.meta.hasAlpha && !o.frame.meta.animated &&
+                    o.frame.meta.frameCount == 1 && o.frame.meta.frameIndex == 0 && o.frame.meta.frameDurationMs == 0 &&
+                    o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                "m4-bmp/detail-32x24-noalpha-not-animated", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 10, 10, {60, 120, 180, 255}, 0, "m4-bmp/pixel(10,10)-solid-color-bgra");
+            ExpectPx(h, o.frame, 0, 0, {60, 120, 180, 255}, 0, "m4-bmp/pixel(0,0)-top-left-not-flipped");
+            ExpectPx(h, o.frame, 31, 23, {60, 120, 180, 255}, 0, "m4-bmp/pixel(31,23)-bottom-right");
+        }
+        const DecodeOutcome fit = decodeFile(Opt(Fix(dir, L"sample.bmp"), DecodeQuality::Fit, 16, 16));
+        h.Check(fit.ok && fit.frame.meta.width == 16 && fit.frame.meta.height == 12 && fit.frame.quality == DecodeQuality::Fit &&
+                    BufferMatchesMeta(fit), "m4-bmp/fit-16x16 -> 16x12", FrameSummary(fit));
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.gif"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.format == ImageFormat::Gif &&
+                    !o.frame.meta.hasAlpha && !o.frame.meta.animated && o.frame.meta.frameCount == 1 &&
+                    o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                "m4-gif-static/detail-32x24-noalpha", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 1, 1, {200, 150, 60, 255}, 0, "m4-gif-static/background-bgra");
+            ExpectPx(h, o.frame, 16, 12, {40, 200, 240, 255}, 0, "m4-gif-static/yellow-rect-bgra");
+            ExpectPx(h, o.frame, 30, 20, {200, 150, 60, 255}, 0, "m4-gif-static/background-outside-rect");
+            ExpectPx(h, o.frame, 0, 0, {200, 150, 60, 255}, 0, "m4-gif-static/corner-background");
+        }
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.tiff"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.format == ImageFormat::Tiff &&
+                    !o.frame.meta.hasAlpha && !o.frame.meta.animated && BufferMatchesMeta(o),
+                "m4-tiff/detail-32x24-noalpha", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 1, 1, {200, 150, 60, 255}, 0, "m4-tiff/background-bgra");
+            ExpectPx(h, o.frame, 16, 12, {40, 200, 240, 255}, 0, "m4-tiff/yellow-rect-bgra");
+            ExpectPx(h, o.frame, 30, 20, {200, 150, 60, 255}, 0, "m4-tiff/background-outside-rect");
+        }
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.ico"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 32 && o.frame.meta.format == ImageFormat::Ico &&
+                    o.frame.meta.hasAlpha && o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                "m4-ico/detail-32x32-hasAlpha", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 16, 16, {40, 230, 250, 255}, 0, "m4-ico/center-yellow-opaque");
+            ExpectPx(h, o.frame, 8, 16, {200, 110, 30, 255}, 0, "m4-ico/left-blue-opaque");
+            ExpectPx(h, o.frame, 1, 1, {0, 0, 0, 0}, 0, "m4-ico/corner-transparent-zeroed");
+            ExpectPx(h, o.frame, 8, 8, {100, 55, 15, 128}, 1, "m4-ico/semi-ring-premultiplied");
+            h.Check(PremultipliedInvariant(o.frame), "m4-ico/all-pixels-RGB<=A");
+        }
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.webp"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 48 && o.frame.meta.height == 32 && o.frame.meta.format == ImageFormat::WebP &&
+                    !o.frame.meta.hasAlpha && !o.frame.meta.animated && BufferMatchesMeta(o),
+                "m4-webp-static/detail-48x32-noalpha", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 1, 1, {160, 60, 90, 255}, 0, "m4-webp-static/bg-purple-lossless");
+            ExpectPx(h, o.frame, 24, 16, {40, 120, 230, 255}, 0, "m4-webp-static/rect-orange-lossless");
+            ExpectPx(h, o.frame, 41, 25, {40, 120, 230, 255}, 0, "m4-webp-static/rect-bottom-right");
+        }
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"alpha.webp"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.format == ImageFormat::WebP &&
+                    o.frame.meta.hasAlpha && BufferMatchesMeta(o),
+                "m4-webp-alpha/detail-32x24-hasAlpha", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 1, 1, {0, 0, 0, 0}, 0, "m4-webp-alpha/transparent-bg-zeroed");
+            ExpectPx(h, o.frame, 8, 6, {25, 50, 100, 128}, 1, "m4-webp-alpha/semi-block-premultiplied");
+            ExpectPx(h, o.frame, 16, 6, {160, 90, 20, 255}, 0, "m4-webp-alpha/opaque-block");
+            h.Check(PremultipliedInvariant(o.frame), "m4-webp-alpha/all-pixels-RGB<=A");
+        }
+        const DecodeOutcome fit = decodeFile(Opt(Fix(dir, L"alpha.webp"), DecodeQuality::Fit, 16, 16));
+        h.Check(fit.ok && fit.frame.meta.width == 16 && fit.frame.meta.height == 12 && fit.frame.meta.hasAlpha &&
+                    fit.frame.quality == DecodeQuality::Fit && BufferMatchesMeta(fit) && PremultipliedInvariant(fit.frame),
+                "m4-webp-alpha/fit-16x12-premultiplied-invariant", FrameSummary(fit));
+    }
+    {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.avif"), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.width == 48 && o.frame.meta.height == 32 && o.frame.meta.format == ImageFormat::Avif &&
+                    !o.frame.meta.hasAlpha && !o.frame.meta.animated && BufferMatchesMeta(o),
+                "m4-avif/detail-48x32-not-animated", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 1, 1, {162, 69, 89, 255}, 45, "m4-avif/approx-bg-purple");
+            ExpectPx(h, o.frame, 24, 16, {35, 126, 240, 255}, 45, "m4-avif/approx-rect-orange");
+        }
+    }
+    {
+        // HEIC：本机装有 Microsoft HEIF/HEVC 扩展时应可解码；缺失时必须是清晰的 UnsupportedFormat。
+        ViewerError e;
+        const ImageFormat f = probeFormat(Fix(dir, L"sample.heic"), &e);
+        h.Check(f == ImageFormat::Heif && e.code == ViewerError::Code::None, "m4-heic/probeFormat-Heif", FormatName(f));
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, L"sample.heic"), DecodeQuality::Detail));
+        if (o.ok) {
+            h.Check(o.frame.meta.width == 64 && o.frame.meta.height == 48 && o.frame.meta.format == ImageFormat::Heif &&
+                        !o.frame.meta.hasAlpha && !o.frame.meta.animated && BufferMatchesMeta(o),
+                    "m4-heic/detail-64x48 (system HEIF decoder available)", FrameSummary(o));
+            if (o.ok) {
+                ExpectPx(h, o.frame, 10, 8, {30, 150, 220, 255}, 20, "m4-heic/top-band-cyan");
+                ExpectPx(h, o.frame, 32, 32, {30, 60, 230, 255}, 20, "m4-heic/box-blue");
+                ExpectPx(h, o.frame, 60, 40, {200, 190, 60, 255}, 20, "m4-heic/bg-yellow");
+            }
+        } else {
+            h.Check(o.error.code == ViewerError::Code::UnsupportedFormat && NoPixels(o) && !o.error.message.empty() &&
+                        !o.error.title.empty(),
+                    "m4-heic/no-system-codec -> UnsupportedFormat-no-pixels", FrameSummary(o));
+        }
+        // 仅含 ftyp 的 HEIC 头：有解码器时 DecodeFailed，缺解码器时 UnsupportedFormat；都不得崩溃、不得产像素。
+        const DecodeOutcome bad = decodeFile(Opt(Fix(dir, L"sniff_heic.bin"), DecodeQuality::Detail));
+        h.Check(!bad.ok && (bad.error.code == ViewerError::Code::UnsupportedFormat ||
+                            bad.error.code == ViewerError::Code::DecodeFailed) &&
+                    NoPixels(bad) && !bad.error.message.empty(),
+                "m4-heic/ftyp-only-stub -> clear-error-no-pixels", FrameSummary(bad));
+    }
+    // 方向：TIFF IFD0 Orientation=6 / WebP EXIF Orientation=6（左半红、右半绿，显示尺寸 64x48）。
+    for (const wchar_t* name : {L"orient_tiff_6.tiff", L"orient_webp_6.webp"}) {
+        const std::string pfx = std::string("m4-orient/") + Narrow(name) + "/";
+        const ImageFormat expectedFmt =
+            std::wstring(name).find(L".tiff") != std::wstring::npos ? ImageFormat::Tiff : ImageFormat::WebP;
+        ImageMetadata m;
+        ViewerError e;
+        const bool mok = readMetadata(Fix(dir, name), m, &e);
+        h.Check(mok && m.orientation == 6 && m.width == 64 && m.height == 48 && m.sourceWidth == 64 &&
+                    m.sourceHeight == 48 && m.format == expectedFmt && !m.animated && m.frameCount == 1,
+                pfx + "metadata-orientation-6-64x48",
+                mok ? "orient=" + std::to_string(m.orientation) + " " + std::to_string(m.width) + "x" +
+                          std::to_string(m.height)
+                    : CodeName(e.code));
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, name), DecodeQuality::Detail));
+        h.Check(o.ok && o.frame.meta.orientation == 6 && o.frame.meta.width == 64 && o.frame.meta.height == 48 &&
+                    o.frame.meta.sourceWidth == 64 && o.frame.meta.sourceHeight == 48 &&
+                    o.frame.meta.format == expectedFmt && BufferMatchesMeta(o),
+                pfx + "detail-oriented-64x48", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 16, 10, {40, 40, 220, 255}, 0, pfx + "left-half-red (EXIF=6 applied)");
+            ExpectPx(h, o.frame, 48, 10, {70, 180, 40, 255}, 0, pfx + "right-half-green (EXIF=6 applied)");
+            ExpectPx(h, o.frame, 31, 40, {40, 40, 220, 255}, 0, pfx + "left-bottom-red (no vertical flip)");
+        }
+        const DecodeOutcome f = decodeFile(Opt(Fix(dir, name), DecodeQuality::Fit, 32, 32));
+        h.Check(f.ok && f.frame.meta.orientation == 6 && f.frame.meta.width == 32 && f.frame.meta.height == 24 &&
+                    f.frame.quality == DecodeQuality::Fit && BufferMatchesMeta(f),
+                pfx + "fit-32x32 -> 32x24", FrameSummary(f));
+        if (f.ok) {
+            ExpectPx(h, f.frame, 4, 6, {40, 40, 220, 255}, 12, pfx + "fit-left-red");
+            ExpectPx(h, f.frame, 28, 6, {70, 180, 40, 255}, 12, pfx + "fit-right-green");
+        }
+    }
+    {
+        // 多页 TIFF 不是动画：probeAnimation 报 frameCount=1，请求第 2 页返回 DecodeFailed。
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"multipage.tiff"), &e);
+        h.Check(e.code == ViewerError::Code::None && !a.isAnimated && a.frameCount == 1 && a.canvasWidth == 32 &&
+                    a.canvasHeight == 24,
+                "m4-multipage-tiff/not-an-animation (frameCount=1)", AnimSummary(a) + " err=" + CodeName(e.code));
+        const DecodeOutcome p1 = decodeFile(FrameOpt(Fix(dir, L"multipage.tiff"), DecodeQuality::Detail, 0));
+        h.Check(p1.ok && p1.frame.meta.width == 32 && p1.frame.meta.height == 24 && !p1.frame.meta.animated &&
+                    p1.frame.meta.frameCount == 1,
+                "m4-multipage-tiff/frame-0-ok", FrameSummary(p1));
+        if (p1.ok) ExpectPx(h, p1.frame, 16, 12, {200, 150, 60, 255}, 0, "m4-multipage-tiff/frame-0-is-first-page");
+        const DecodeOutcome p2 = decodeFile(FrameOpt(Fix(dir, L"multipage.tiff"), DecodeQuality::Detail, 1));
+        h.Check(!p2.ok && p2.error.code == ViewerError::Code::DecodeFailed && NoPixels(p2) && !p2.error.message.empty(),
+                "m4-multipage-tiff/frameIndex-1 -> DecodeFailed-no-pixels", FrameSummary(p2));
+        const DecodeOutcome pdef = decodeFile(FrameOpt(Fix(dir, L"multipage.tiff"), DecodeQuality::Detail, kDefaultImageFrame));
+        h.Check(pdef.ok && pdef.frame.meta.frameIndex == 0, "m4-multipage-tiff/kDefaultImageFrame == frame 0",
+                FrameSummary(pdef));
+    }
+}
+
+void TestStaticErrors(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 static errors / truncation ==\n";
+    struct TC {
+        const wchar_t* file;
+        bool allowUnsupported;
+    };
+    const TC cases[] = {
+        {L"truncated.bmp", false},  {L"truncated.tiff", false}, {L"truncated.ico", false},
+        {L"truncated.webp", false}, {L"truncated.avif", true},  {L"truncated.heic", true},
+    };
+    for (const auto& c : cases) {
+        const DecodeOutcome o = decodeFile(Opt(Fix(dir, c.file), DecodeQuality::Detail));
+        const bool codeOk = o.error.code == ViewerError::Code::DecodeFailed ||
+                            (c.allowUnsupported && o.error.code == ViewerError::Code::UnsupportedFormat);
+        h.Check(!o.ok && codeOk && NoPixels(o) && !o.error.message.empty() && !o.error.title.empty(),
+                std::string("m4-errors/") + Narrow(c.file) + " -> DecodeFailed-no-pixels", FrameSummary(o));
+    }
+    for (const wchar_t* name : {L"stripes_1px.png", L"orient_1.jpg", L"sample.webp", L"sample.bmp"}) {
+        const DecodeOutcome o = decodeFile(FrameOpt(Fix(dir, name), DecodeQuality::Fit, 1));
+        h.Check(!o.ok && o.error.code == ViewerError::Code::DecodeFailed && NoPixels(o) && !o.error.message.empty(),
+                std::string("m4-errors/") + Narrow(name) + " frameIndex=1 -> DecodeFailed-no-pixels", FrameSummary(o));
+    }
+    {
+        const DecodeOutcome o = decodeFile(FrameOpt(Fix(dir, L"stripes_1px.png"), DecodeQuality::Detail, kDefaultImageFrame));
+        const DecodeOutcome d = decodeFile(Opt(Fix(dir, L"stripes_1px.png"), DecodeQuality::Detail));
+        h.Check(o.ok && d.ok && SamePixels(o.frame, d.frame),
+                "m4-errors/still-kDefaultImageFrame-equals-frame-0", FrameSummary(o));
+    }
+}
+
+void TestAnimationProbe(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 animation probe: GIF / animated WebP / APNG ==\n";
+    {
+        ViewerError e;
+        e.code = ViewerError::Code::DecodeFailed;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_gif.gif"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 4 && a.canvasWidth == 64 &&
+                    a.canvasHeight == 48 && a.loopCount == 2 && a.defaultImageParticipates &&
+                    a.format == ImageFormat::Gif,
+                "anim-probe/gif frames=4 loop=2 (NETSCAPE 1 -> total plays 2)", AnimSummary(a));
+        h.Check(DurationsAre(a, {100, 50, 150, 20}) && a.totalDurationMs == 320,
+                "anim-probe/gif durations 100/50/150/20 total=320", AnimSummary(a));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_webp.webp"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 5 && a.canvasWidth == 64 &&
+                    a.canvasHeight == 48 && a.loopCount == 3 && a.defaultImageParticipates &&
+                    a.format == ImageFormat::WebP,
+                "anim-probe/webp frames=5 loop=3 (ANIM loop 2 -> total plays 3)", AnimSummary(a));
+        h.Check(DurationsAre(a, {100, 50, 150, 20, 30}) && a.totalDurationMs == 350,
+                "anim-probe/webp durations 100/50/150/20/30 total=350", AnimSummary(a));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_apng.png"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 4 && a.canvasWidth == 64 &&
+                    a.canvasHeight == 48 && a.loopCount == 3 && a.defaultImageParticipates &&
+                    a.format == ImageFormat::Png,
+                "anim-probe/apng frames=4 loop=3 (num_plays) default-image-participates", AnimSummary(a));
+        h.Check(DurationsAre(a, {100, 50, 150, 20}) && a.totalDurationMs == 320,
+                "anim-probe/apng durations 100/50/150/20 total=320", AnimSummary(a));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_apng_nodefault.png"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 3 && a.canvasWidth == 64 &&
+                    a.canvasHeight == 48 && a.loopCount == 0 && !a.defaultImageParticipates,
+                "anim-probe/apng-nodefault frames=3 loop=infinite default-image-excluded", AnimSummary(a));
+        h.Check(DurationsAre(a, {100, 100, 100}) && a.totalDurationMs == 300,
+                "anim-probe/apng-nodefault durations 100/100/100 total=300", AnimSummary(a));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_apng_rgb.png"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 2 && a.loopCount == 2 &&
+                    a.defaultImageParticipates && DurationsAre(a, {30, 70}) && a.totalDurationMs == 100,
+                "anim-probe/apng-rgb frames=2 loop=2 durations 30/70", AnimSummary(a));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"anim_apng_indexed.png"), &e);
+        h.Check(e.code == ViewerError::Code::None && a.isAnimated && a.frameCount == 3 && a.loopCount == 0 &&
+                    a.defaultImageParticipates && DurationsAre(a, {100, 50, 150}) && a.totalDurationMs == 300,
+                "anim-probe/apng-indexed frames=3 loop=infinite durations 100/50/150", AnimSummary(a));
+    }
+    struct SC {
+        const wchar_t* file;
+        std::uint32_t w;
+        std::uint32_t h;
+    };
+    const SC stills[] = {
+        {L"sample.gif", 32, 24},   {L"sample.bmp", 32, 24},    {L"sample.tiff", 32, 24},
+        {L"sample.ico", 32, 32},   {L"sample.webp", 48, 32},   {L"sample.avif", 48, 32},
+        {L"stripes_1px.png", 64, 32}, {L"orient_1.jpg", 640, 480},
+        {L"orient_webp_6.webp", 64, 48},
+    };
+    for (const auto& c : stills) {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, c.file), &e);
+        h.Check(e.code == ViewerError::Code::None && !a.isAnimated && a.frameCount == 1 && a.canvasWidth == c.w &&
+                    a.canvasHeight == c.h && a.loopCount == 0 && a.totalDurationMs == 0 && a.defaultImageParticipates &&
+                    a.frameDurationsMs.size() == 1 && a.frameDurationsMs[0] == 0,
+                std::string("anim-probe/still-") + Narrow(c.file), AnimSummary(a) + " err=" + CodeName(e.code));
+    }
+    {
+        // HEIC：有系统 HEIF 解码器时按静图探测；缺失时 probeAnimation 必须给出可读错误而非崩溃。
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"sample.heic"), &e);
+        const bool stillOk = e.code == ViewerError::Code::None && !a.isAnimated && a.frameCount == 1 &&
+                             a.canvasWidth == 64 && a.canvasHeight == 48 && a.loopCount == 0;
+        const bool missingCodec = a.frameCount == 0 && e.code == ViewerError::Code::UnsupportedFormat && !e.message.empty();
+        h.Check(stillOk || missingCodec, "anim-probe/still-sample.heic (still, or UnsupportedFormat without HEIF codec)",
+                AnimSummary(a) + " err=" + CodeName(e.code));
+    }
+    {
+        ImageMetadata m;
+        ViewerError e;
+        const bool ok = readMetadata(Fix(dir, L"anim_gif.gif"), m, &e);
+        h.Check(ok && m.animated && m.frameCount == 4 && m.frameIndex == 0 && m.frameDurationMs == 100 &&
+                    m.width == 64 && m.height == 48 && m.format == ImageFormat::Gif && m.hasAlpha,
+                "anim-meta/gif animated-frameCount4-duration100-64x48-hasAlpha",
+                ok ? "animated=" + std::to_string(m.animated) + " fc=" + std::to_string(m.frameCount) + " dur=" +
+                         std::to_string(m.frameDurationMs)
+                   : CodeName(e.code));
+    }
+    {
+        ImageMetadata m;
+        ViewerError e;
+        const bool ok = readMetadata(Fix(dir, L"anim_apng_nodefault.png"), m, &e);
+        h.Check(ok && m.animated && m.frameCount == 3 && m.frameIndex == 0 && m.frameDurationMs == 100 &&
+                    m.width == 64 && m.height == 48 && m.format == ImageFormat::Png,
+                "anim-meta/apng-nodefault frameCount=3-duration100 (playable frames exclude default image)",
+                ok ? "fc=" + std::to_string(m.frameCount) + " dur=" + std::to_string(m.frameDurationMs) : CodeName(e.code));
+    }
+    {
+        ImageMetadata m;
+        ViewerError e;
+        const bool ok = readMetadata(Fix(dir, L"sample.gif"), m, &e);
+        h.Check(ok && !m.animated && m.frameCount == 1 && m.frameDurationMs == 0 && m.width == 32 && m.height == 24,
+                "anim-meta/sample.gif still-frameCount1-duration0",
+                ok ? "animated=" + std::to_string(m.animated) + " fc=" + std::to_string(m.frameCount) : CodeName(e.code));
+    }
+    {
+        ViewerError e;
+        e.code = ViewerError::Code::DecodeFailed;
+        const AnimationInfo a = probeAnimation(Fix(dir, L"no_such_anim_file.gif"), &e);
+        h.Check(!a.isAnimated && a.frameCount == 0 && e.code == ViewerError::Code::NotFound && !e.message.empty(),
+                "anim-probe/missing -> frameCount0 NotFound", CodeName(e.code));
+    }
+    {
+        ViewerError e;
+        const AnimationInfo a = probeAnimation(dir, &e);
+        h.Check(!a.isAnimated && a.frameCount == 0 && e.code == ViewerError::Code::AccessDenied,
+                "anim-probe/directory -> frameCount0 AccessDenied", CodeName(e.code));
+    }
+    for (const wchar_t* name : {L"bad_apng_frames.png", L"bad_webp_noanim.webp", L"truncated_anim_gif.gif",
+                                L"truncated_anim_webp.webp", L"truncated_anim_apng.png"}) {
+        ViewerError e;
+        e.code = ViewerError::Code::None;
+        const AnimationInfo a = probeAnimation(Fix(dir, name), &e);
+        h.Check(!a.isAnimated && a.frameCount == 0 && e.code == ViewerError::Code::DecodeFailed && !e.message.empty(),
+                std::string("anim-probe/broken-") + Narrow(name) + " -> frameCount0 DecodeFailed",
+                AnimSummary(a) + " err=" + CodeName(e.code));
+    }
+}
+
+void TestGifAnimation(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 animation pixels: anim_gif.gif (disposal 0/2/3, transparency, delays, loop) ==\n";
+    const std::wstring path = Fix(dir, L"anim_gif.gif");
+    const auto frame = [&](std::uint32_t index, DecodeQuality q = DecodeQuality::Detail, std::uint32_t tw = 0,
+                           std::uint32_t th = 0, std::uint64_t budget = 64'000'000, bool allowLimited = true) {
+        return decodeFile(FrameOpt(path, q, index, tw, th, budget, allowLimited));
+    };
+    struct FM {
+        std::uint32_t index;
+        std::uint32_t duration;
+        bool hasAlpha;
+    };
+    const FM metas[] = {{0, 100, false}, {1, 50, false}, {2, 150, true}, {3, 20, true}};
+    for (const auto& m : metas) {
+        const DecodeOutcome o = frame(m.index);
+        const std::string pfx = "anim-gif/frame-" + std::to_string(m.index) + "/";
+        h.Check(o.ok && o.frame.meta.width == 64 && o.frame.meta.height == 48 && o.frame.meta.sourceWidth == 64 &&
+                    o.frame.meta.sourceHeight == 48 && o.frame.meta.format == ImageFormat::Gif &&
+                    o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                pfx + "ok-64x48-gif-detail", FrameSummary(o));
+        h.Check(o.ok && o.frame.meta.animated && o.frame.meta.frameCount == 4 && o.frame.meta.frameIndex == m.index &&
+                    o.frame.meta.frameDurationMs == m.duration && o.frame.meta.hasAlpha == m.hasAlpha,
+                pfx + "meta-animated-frameCount4-frameIndex-duration-hasAlpha",
+                FrameSummary(o) + " idx=" + std::to_string(o.frame.meta.frameIndex) + " dur=" +
+                    std::to_string(o.frame.meta.frameDurationMs) + " alpha=" + std::to_string(o.frame.meta.hasAlpha));
+        if (o.ok) h.Check(PremultipliedInvariant(o.frame), pfx + "all-pixels-RGB<=A");
+    }
+    if (const DecodeOutcome f0 = frame(0); f0.ok) {
+        ExpectPx(h, f0.frame, 1, 1, {40, 40, 220, 255}, 0, "anim-gif/frame-0/top-left-red");
+        ExpectPx(h, f0.frame, 40, 30, {40, 40, 220, 255}, 0, "anim-gif/frame-0/center-red");
+        ExpectPx(h, f0.frame, 63, 47, {40, 40, 220, 255}, 0, "anim-gif/frame-0/bottom-right-red");
+    }
+    if (const DecodeOutcome f1 = frame(1); f1.ok) {
+        // 子矩形 (16,12)-(47,35) 绿色；左上 8x8 透明洞 -> 露出底层红色。
+        ExpectPx(h, f1.frame, 17, 13, {40, 40, 220, 255}, 0, "anim-gif/frame-1/transparent-hole-shows-red");
+        ExpectPx(h, f1.frame, 23, 19, {40, 40, 220, 255}, 0, "anim-gif/frame-1/hole-bottom-right-shows-red");
+        ExpectPx(h, f1.frame, 24, 13, {70, 180, 40, 255}, 0, "anim-gif/frame-1/rect-green-right-of-hole");
+        ExpectPx(h, f1.frame, 40, 30, {70, 180, 40, 255}, 0, "anim-gif/frame-1/rect-green-center");
+        ExpectPx(h, f1.frame, 16, 12, {40, 40, 220, 255}, 0, "anim-gif/frame-1/rect-top-left-is-hole");
+        ExpectPx(h, f1.frame, 15, 11, {40, 40, 220, 255}, 0, "anim-gif/frame-1/outside-rect-red-top-left");
+        ExpectPx(h, f1.frame, 62, 12, {40, 40, 220, 255}, 0, "anim-gif/frame-1/outside-rect-red-right");
+    }
+    if (const DecodeOutcome f2 = frame(2); f2.ok) {
+        // frame 1 disposal=2 -> 其矩形恢复为透明；frame 2 蓝色矩形 (32,24)-(63,47)。
+        ExpectPx(h, f2.frame, 20, 14, {0, 0, 0, 0}, 0, "anim-gif/frame-2/frame-1-rect-cleared-to-transparent");
+        ExpectPx(h, f2.frame, 40, 30, {210, 70, 40, 255}, 0, "anim-gif/frame-2/blue-rect-over-cleared-area");
+        ExpectPx(h, f2.frame, 48, 40, {210, 70, 40, 255}, 0, "anim-gif/frame-2/blue-rect-over-red");
+        ExpectPx(h, f2.frame, 48, 20, {40, 40, 220, 255}, 0, "anim-gif/frame-2/red-outside-cleared-rect");
+        ExpectPx(h, f2.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-gif/frame-2/corner-red");
+    }
+    if (const DecodeOutcome f3 = frame(3); f3.ok) {
+        // frame 2 disposal=3 -> 恢复 frame 2 绘制前的画面（frame 1 已清除的透明区 + 红色）；
+        // frame 3 黄色矩形 (8,32)-(23,47)。
+        ExpectPx(h, f3.frame, 40, 30, {0, 0, 0, 0}, 0, "anim-gif/frame-3/frame-2-restore-previous-transparent");
+        ExpectPx(h, f3.frame, 56, 40, {40, 40, 220, 255}, 0, "anim-gif/frame-3/frame-2-restore-previous-red");
+        ExpectPx(h, f3.frame, 12, 40, {30, 220, 240, 255}, 0, "anim-gif/frame-3/yellow-rect");
+        ExpectPx(h, f3.frame, 20, 34, {30, 220, 240, 255}, 0, "anim-gif/frame-3/yellow-inside-cleared-area");
+        ExpectPx(h, f3.frame, 20, 14, {0, 0, 0, 0}, 0, "anim-gif/frame-3/transparent-area-persists");
+        ExpectPx(h, f3.frame, 48, 40, {40, 40, 220, 255}, 0, "anim-gif/frame-3/red-persists-bottom-right");
+    }
+    {
+        const DecodeOutcome d = frame(kDefaultImageFrame);
+        const DecodeOutcome f0 = frame(0);
+        h.Check(d.ok && f0.ok && SamePixels(d.frame, f0.frame) && d.frame.meta.frameIndex == 0,
+                "anim-gif/kDefaultImageFrame-equals-frame-0", FrameSummary(d));
+    }
+    for (std::uint32_t bad : {4u, 5u, 999u}) {
+        const DecodeOutcome o = frame(bad);
+        h.Check(!o.ok && o.error.code == ViewerError::Code::DecodeFailed && NoPixels(o) && !o.error.message.empty(),
+                "anim-gif/frameIndex-" + std::to_string(bad) + " -> DecodeFailed-no-pixels", FrameSummary(o));
+    }
+    {
+        // Fit 缩放 + 帧序号：先合成再缩放（frame 2 请求 32x32 -> 32x24）。
+        const DecodeOutcome o = frame(2, DecodeQuality::Fit, 32, 32);
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.sourceWidth == 64 &&
+                    o.frame.meta.sourceHeight == 48 && o.frame.quality == DecodeQuality::Fit &&
+                    o.frame.meta.frameIndex == 2 && o.frame.meta.frameDurationMs == 150 && o.frame.meta.animated &&
+                    o.frame.meta.frameCount == 4 && BufferMatchesMeta(o),
+                "anim-gif/fit-32x32-frame-2 -> 32x24-frameIndex-preserved",
+                FrameSummary(o) + " idx=" + std::to_string(o.frame.meta.frameIndex));
+        if (o.ok) {
+            const Bgra transparent = AtSafe(o.frame, 10, 7); // 源 (20,14)
+            h.Check(transparent.a == 0, "anim-gif/fit/transparent-area-alpha-0", Px(transparent));
+            ExpectPx(h, o.frame, 20, 15, {210, 70, 40, 255}, 6, "anim-gif/fit/blue-rect-scaled");
+            ExpectPx(h, o.frame, 1, 1, {40, 40, 220, 255}, 6, "anim-gif/fit/red-corner-scaled");
+            h.Check(PremultipliedInvariant(o.frame), "anim-gif/fit/all-pixels-RGB<=A");
+        }
+    }
+    {
+        // 预算降级：Detail 超出 maxOutputPixels，allowLimitedPreview -> Fit + limitedPreview，仍返回请求帧。
+        const DecodeOutcome o = frame(1, DecodeQuality::Detail, 0, 0, 300, true);
+        const std::uint64_t px = static_cast<std::uint64_t>(o.frame.meta.width) * o.frame.meta.height;
+        const double aspect = o.frame.meta.height ? static_cast<double>(o.frame.meta.width) / o.frame.meta.height : 0.0;
+        h.Check(o.ok && px <= 300 && o.frame.quality == DecodeQuality::Fit && o.frame.limitedPreview &&
+                    o.frame.meta.limitedPreview && o.frame.meta.frameIndex == 1 && o.frame.meta.frameDurationMs == 50 &&
+                    o.frame.meta.animated && BufferMatchesMeta(o) && std::abs(aspect - 64.0 / 48.0) <= 0.05,
+                "anim-gif/detail-budget300-frame-1 -> Fit-limitedPreview",
+                FrameSummary(o) + " px=" + std::to_string(px) + " aspect=" + std::to_string(aspect));
+        const DecodeOutcome big = frame(1, DecodeQuality::Detail, 0, 0, 300, false);
+        h.Check(!big.ok && big.error.code == ViewerError::Code::TooLarge && NoPixels(big),
+                "anim-gif/detail-budget300-allowLimited=false -> TooLarge-no-pixels", FrameSummary(big));
+    }
+    {
+        std::atomic<bool> cancel{true};
+        DecodeOptions o = FrameOpt(path, DecodeQuality::Detail, 2);
+        o.cancel = &cancel;
+        const DecodeOutcome out = decodeFile(o);
+        h.Check(!out.ok && out.error.code == ViewerError::Code::Unknown && out.error.message == L"已取消" && NoPixels(out),
+                "anim-gif/cancel-pre-cancelled-frame-2 -> cancelled-no-pixels", FrameSummary(out));
+    }
+}
+
+void TestWebpAnimation(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 animation pixels: anim_webp.webp (ANMF rect, blend/no-blend, dispose background) ==\n";
+    const std::wstring path = Fix(dir, L"anim_webp.webp");
+    const auto frame = [&](std::uint32_t index, DecodeQuality q = DecodeQuality::Detail, std::uint32_t tw = 0,
+                           std::uint32_t th = 0, std::uint64_t budget = 64'000'000, bool allowLimited = true) {
+        return decodeFile(FrameOpt(path, q, index, tw, th, budget, allowLimited));
+    };
+    struct FM {
+        std::uint32_t index;
+        std::uint32_t duration;
+        bool hasAlpha;
+    };
+    const FM metas[] = {{0, 100, false}, {1, 50, false}, {2, 150, true}, {3, 20, true}, {4, 30, true}};
+    for (const auto& m : metas) {
+        const DecodeOutcome o = frame(m.index);
+        const std::string pfx = "anim-webp/frame-" + std::to_string(m.index) + "/";
+        h.Check(o.ok && o.frame.meta.width == 64 && o.frame.meta.height == 48 && o.frame.meta.sourceWidth == 64 &&
+                    o.frame.meta.sourceHeight == 48 && o.frame.meta.format == ImageFormat::WebP &&
+                    o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                pfx + "ok-64x48-webp-detail", FrameSummary(o));
+        h.Check(o.ok && o.frame.meta.animated && o.frame.meta.frameCount == 5 && o.frame.meta.frameIndex == m.index &&
+                    o.frame.meta.frameDurationMs == m.duration && o.frame.meta.hasAlpha == m.hasAlpha,
+                pfx + "meta-animated-frameCount5-frameIndex-duration-hasAlpha",
+                FrameSummary(o) + " idx=" + std::to_string(o.frame.meta.frameIndex) + " dur=" +
+                    std::to_string(o.frame.meta.frameDurationMs) + " alpha=" + std::to_string(o.frame.meta.hasAlpha));
+        if (o.ok) h.Check(PremultipliedInvariant(o.frame), pfx + "all-pixels-RGB<=A");
+    }
+    if (const DecodeOutcome f0 = frame(0); f0.ok) {
+        ExpectPx(h, f0.frame, 1, 1, {40, 40, 220, 255}, 0, "anim-webp/frame-0/top-left-red");
+        ExpectPx(h, f0.frame, 40, 30, {40, 40, 220, 255}, 0, "anim-webp/frame-0/center-red");
+    }
+    if (const DecodeOutcome f1 = frame(1); f1.ok) {
+        // 半透明绿 (40,180,70,128) alpha-blend 到红底 -> 预乘 BGRA ≈ (55,110,130,255)。
+        ExpectPx(h, f1.frame, 40, 20, {55, 110, 130, 255}, 3, "anim-webp/frame-1/semi-green-blended-over-red");
+        ExpectPx(h, f1.frame, 16, 12, {55, 110, 130, 255}, 3, "anim-webp/frame-1/blend-at-rect-top-left");
+        ExpectPx(h, f1.frame, 15, 11, {40, 40, 220, 255}, 0, "anim-webp/frame-1/outside-rect-red");
+        ExpectPx(h, f1.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-webp/frame-1/corner-red");
+    }
+    if (const DecodeOutcome f2 = frame(2); f2.ok) {
+        // 半透明蓝 (40,70,210,128) no-blend 直接替换 -> 预乘 BGRA ≈ (105,35,20,128)，不与红底混合。
+        ExpectPx(h, f2.frame, 40, 30, {105, 35, 20, 128}, 2, "anim-webp/frame-2/semi-blue-replaced-not-blended");
+        ExpectPx(h, f2.frame, 48, 40, {105, 35, 20, 128}, 2, "anim-webp/frame-2/replaced-rect-bottom-right");
+        ExpectPx(h, f2.frame, 20, 14, {55, 110, 130, 255}, 3, "anim-webp/frame-2/previous-green-blend-kept");
+        ExpectPx(h, f2.frame, 48, 20, {40, 40, 220, 255}, 0, "anim-webp/frame-2/red-outside-rects");
+    }
+    if (const DecodeOutcome f3 = frame(3); f3.ok) {
+        ExpectPx(h, f3.frame, 12, 36, {30, 220, 240, 255}, 1, "anim-webp/frame-3/yellow-rect");
+        ExpectPx(h, f3.frame, 40, 30, {105, 35, 20, 128}, 2, "anim-webp/frame-3/semi-blue-kept");
+        ExpectPx(h, f3.frame, 20, 14, {55, 110, 130, 255}, 3, "anim-webp/frame-3/green-blend-kept");
+    }
+    if (const DecodeOutcome f4 = frame(4); f4.ok) {
+        // frame 3 dispose-to-background -> 其矩形 (8,32)-(23,47) 清为透明；frame 4 白色 (0,0)-(7,7)。
+        ExpectPx(h, f4.frame, 2, 2, {255, 255, 255, 255}, 0, "anim-webp/frame-4/white-rect");
+        ExpectPx(h, f4.frame, 12, 36, {0, 0, 0, 0}, 0, "anim-webp/frame-4/frame-3-rect-disposed-to-transparent");
+        ExpectPx(h, f4.frame, 40, 30, {105, 35, 20, 128}, 2, "anim-webp/frame-4/semi-blue-kept");
+        ExpectPx(h, f4.frame, 20, 14, {55, 110, 130, 255}, 3, "anim-webp/frame-4/green-blend-kept");
+        ExpectPx(h, f4.frame, 0, 0, {255, 255, 255, 255}, 0, "anim-webp/frame-4/white-corner");
+    }
+    {
+        const DecodeOutcome d = frame(kDefaultImageFrame);
+        const DecodeOutcome f0 = frame(0);
+        h.Check(d.ok && f0.ok && SamePixels(d.frame, f0.frame) && d.frame.meta.frameIndex == 0,
+                "anim-webp/kDefaultImageFrame-equals-frame-0", FrameSummary(d));
+    }
+    for (std::uint32_t bad : {5u, 6u, 999u}) {
+        const DecodeOutcome o = frame(bad);
+        h.Check(!o.ok && o.error.code == ViewerError::Code::DecodeFailed && NoPixels(o) && !o.error.message.empty(),
+                "anim-webp/frameIndex-" + std::to_string(bad) + " -> DecodeFailed-no-pixels", FrameSummary(o));
+    }
+    {
+        const DecodeOutcome o = frame(3, DecodeQuality::Fit, 32, 32);
+        h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.sourceWidth == 64 &&
+                    o.frame.meta.sourceHeight == 48 && o.frame.quality == DecodeQuality::Fit &&
+                    o.frame.meta.frameIndex == 3 && o.frame.meta.frameDurationMs == 20 && o.frame.meta.hasAlpha &&
+                    BufferMatchesMeta(o),
+                "anim-webp/fit-32x32-frame-3 -> 32x24-frameIndex-preserved", FrameSummary(o));
+        if (o.ok) {
+            ExpectPx(h, o.frame, 6, 18, {30, 220, 240, 255}, 6, "anim-webp/fit/yellow-rect-scaled");
+            ExpectPx(h, o.frame, 20, 15, {105, 35, 20, 128}, 8, "anim-webp/fit/semi-blue-scaled");
+            ExpectPx(h, o.frame, 10, 7, {55, 110, 130, 255}, 8, "anim-webp/fit/green-blend-scaled");
+            h.Check(PremultipliedInvariant(o.frame), "anim-webp/fit/all-pixels-RGB<=A");
+        }
+    }
+    {
+        const DecodeOutcome o = frame(4, DecodeQuality::Detail, 0, 0, 300, true);
+        const std::uint64_t px = static_cast<std::uint64_t>(o.frame.meta.width) * o.frame.meta.height;
+        h.Check(o.ok && px <= 300 && o.frame.quality == DecodeQuality::Fit && o.frame.limitedPreview &&
+                    o.frame.meta.frameIndex == 4 && o.frame.meta.frameDurationMs == 30 && BufferMatchesMeta(o),
+                "anim-webp/detail-budget300-frame-4 -> Fit-limitedPreview", FrameSummary(o) + " px=" + std::to_string(px));
+    }
+    {
+        std::atomic<bool> cancel{true};
+        DecodeOptions o = FrameOpt(path, DecodeQuality::Detail, 4);
+        o.cancel = &cancel;
+        const DecodeOutcome out = decodeFile(o);
+        h.Check(!out.ok && out.error.code == ViewerError::Code::Unknown && out.error.message == L"已取消" && NoPixels(out),
+                "anim-webp/cancel-pre-cancelled-frame-4 -> cancelled-no-pixels", FrameSummary(out));
+    }
+}
+
+void TestApngAnimation(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 animation pixels: APNG (dispose 0/1/2, blend SOURCE/OVER, default image variants) ==\n";
+    {
+        const std::wstring path = Fix(dir, L"anim_apng.png");
+        const auto frame = [&](std::uint32_t index, DecodeQuality q = DecodeQuality::Detail, std::uint32_t tw = 0,
+                               std::uint32_t th = 0, std::uint64_t budget = 64'000'000, bool allowLimited = true) {
+            return decodeFile(FrameOpt(path, q, index, tw, th, budget, allowLimited));
+        };
+        struct FM {
+            std::uint32_t index;
+            std::uint32_t duration;
+            bool hasAlpha;
+        };
+        const FM metas[] = {{0, 100, false}, {1, 50, false}, {2, 150, true}, {3, 20, true}};
+        for (const auto& m : metas) {
+            const DecodeOutcome o = frame(m.index);
+            const std::string pfx = "anim-apng/frame-" + std::to_string(m.index) + "/";
+            h.Check(o.ok && o.frame.meta.width == 64 && o.frame.meta.height == 48 && o.frame.meta.sourceWidth == 64 &&
+                        o.frame.meta.sourceHeight == 48 && o.frame.meta.format == ImageFormat::Png &&
+                        o.frame.quality == DecodeQuality::Detail && BufferMatchesMeta(o),
+                    pfx + "ok-64x48-png-detail", FrameSummary(o));
+            h.Check(o.ok && o.frame.meta.animated && o.frame.meta.frameCount == 4 && o.frame.meta.frameIndex == m.index &&
+                        o.frame.meta.frameDurationMs == m.duration && o.frame.meta.hasAlpha == m.hasAlpha,
+                    pfx + "meta-animated-frameCount4-frameIndex-duration-hasAlpha",
+                    FrameSummary(o) + " idx=" + std::to_string(o.frame.meta.frameIndex) + " dur=" +
+                        std::to_string(o.frame.meta.frameDurationMs) + " alpha=" + std::to_string(o.frame.meta.hasAlpha));
+            if (o.ok) h.Check(PremultipliedInvariant(o.frame), pfx + "all-pixels-RGB<=A");
+        }
+        if (const DecodeOutcome f0 = frame(0); f0.ok) {
+            ExpectPx(h, f0.frame, 1, 1, {40, 40, 220, 255}, 0, "anim-apng/frame-0/default-image-red");
+            ExpectPx(h, f0.frame, 40, 30, {40, 40, 220, 255}, 0, "anim-apng/frame-0/center-red");
+        }
+        if (const DecodeOutcome f1 = frame(1); f1.ok) {
+            // 半透明绿 OVER 红底（blend_op=1）-> 预乘 BGRA ≈ (55,110,130,255)。
+            ExpectPx(h, f1.frame, 40, 20, {55, 110, 130, 255}, 2, "anim-apng/frame-1/semi-green-OVER-red");
+            ExpectPx(h, f1.frame, 17, 13, {55, 110, 130, 255}, 2, "anim-apng/frame-1/blend-at-rect-origin");
+            ExpectPx(h, f1.frame, 15, 11, {40, 40, 220, 255}, 0, "anim-apng/frame-1/outside-rect-red");
+            ExpectPx(h, f1.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-apng/frame-1/corner-red");
+        }
+        if (const DecodeOutcome f2 = frame(2); f2.ok) {
+            // frame 1 dispose=BACKGROUND -> 其矩形清为透明；frame 2 SOURCE 蓝色矩形 (32,24)-(63,47)。
+            ExpectPx(h, f2.frame, 20, 14, {0, 0, 0, 0}, 0, "anim-apng/frame-2/frame-1-rect-cleared-to-transparent");
+            ExpectPx(h, f2.frame, 40, 30, {210, 70, 40, 255}, 0, "anim-apng/frame-2/blue-rect-over-cleared-area");
+            ExpectPx(h, f2.frame, 48, 40, {210, 70, 40, 255}, 0, "anim-apng/frame-2/blue-rect-over-red");
+            ExpectPx(h, f2.frame, 48, 20, {40, 40, 220, 255}, 0, "anim-apng/frame-2/red-outside-cleared-rect");
+            ExpectPx(h, f2.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-apng/frame-2/corner-red");
+        }
+        if (const DecodeOutcome f3 = frame(3); f3.ok) {
+            // frame 2 dispose=PREVIOUS -> 恢复 frame 2 绘制前（frame 1 已清除的透明区 + 红）；
+            // frame 3 OVER 黄色矩形 (8,32)-(23,47)。
+            ExpectPx(h, f3.frame, 40, 30, {0, 0, 0, 0}, 0, "anim-apng/frame-3/frame-2-restore-previous-transparent");
+            ExpectPx(h, f3.frame, 56, 40, {40, 40, 220, 255}, 0, "anim-apng/frame-3/frame-2-restore-previous-red");
+            ExpectPx(h, f3.frame, 12, 40, {30, 220, 240, 255}, 0, "anim-apng/frame-3/yellow-rect");
+            ExpectPx(h, f3.frame, 20, 34, {30, 220, 240, 255}, 0, "anim-apng/frame-3/yellow-inside-cleared-area");
+            ExpectPx(h, f3.frame, 20, 14, {0, 0, 0, 0}, 0, "anim-apng/frame-3/transparent-area-persists");
+            ExpectPx(h, f3.frame, 48, 40, {40, 40, 220, 255}, 0, "anim-apng/frame-3/red-persists-bottom-right");
+        }
+        {
+            const DecodeOutcome d = frame(kDefaultImageFrame);
+            const DecodeOutcome f0 = frame(0);
+            h.Check(d.ok && f0.ok && SamePixels(d.frame, f0.frame) && d.frame.meta.frameIndex == 0,
+                    "anim-apng/kDefaultImageFrame-equals-frame-0-when-default-participates", FrameSummary(d));
+        }
+        for (std::uint32_t bad : {4u, 5u, 999u}) {
+            const DecodeOutcome o = frame(bad);
+            h.Check(!o.ok && o.error.code == ViewerError::Code::DecodeFailed && NoPixels(o) && !o.error.message.empty(),
+                    "anim-apng/frameIndex-" + std::to_string(bad) + " -> DecodeFailed-no-pixels", FrameSummary(o));
+        }
+        {
+            const DecodeOutcome o = frame(2, DecodeQuality::Fit, 32, 32);
+            h.Check(o.ok && o.frame.meta.width == 32 && o.frame.meta.height == 24 && o.frame.meta.sourceWidth == 64 &&
+                        o.frame.meta.sourceHeight == 48 && o.frame.quality == DecodeQuality::Fit &&
+                        o.frame.meta.frameIndex == 2 && o.frame.meta.frameDurationMs == 150 && o.frame.meta.animated &&
+                        BufferMatchesMeta(o),
+                    "anim-apng/fit-32x32-frame-2 -> 32x24-frameIndex-preserved", FrameSummary(o));
+            if (o.ok) {
+                const Bgra transparent = AtSafe(o.frame, 10, 7); // 源 (20,14)
+                h.Check(transparent.a == 0, "anim-apng/fit/transparent-area-alpha-0", Px(transparent));
+                ExpectPx(h, o.frame, 20, 15, {210, 70, 40, 255}, 6, "anim-apng/fit/blue-rect-scaled");
+                ExpectPx(h, o.frame, 1, 1, {40, 40, 220, 255}, 6, "anim-apng/fit/red-corner-scaled");
+                h.Check(PremultipliedInvariant(o.frame), "anim-apng/fit/all-pixels-RGB<=A");
+            }
+        }
+        {
+            const DecodeOutcome o = frame(2, DecodeQuality::Detail, 0, 0, 300, true);
+            const std::uint64_t px = static_cast<std::uint64_t>(o.frame.meta.width) * o.frame.meta.height;
+            h.Check(o.ok && px <= 300 && o.frame.quality == DecodeQuality::Fit && o.frame.limitedPreview &&
+                        o.frame.meta.limitedPreview && o.frame.meta.frameIndex == 2 && BufferMatchesMeta(o),
+                    "anim-apng/detail-budget300-frame-2 -> Fit-limitedPreview",
+                    FrameSummary(o) + " px=" + std::to_string(px));
+            const DecodeOutcome big = frame(2, DecodeQuality::Detail, 0, 0, 300, false);
+            h.Check(!big.ok && big.error.code == ViewerError::Code::TooLarge && NoPixels(big),
+                    "anim-apng/detail-budget300-allowLimited=false -> TooLarge-no-pixels", FrameSummary(big));
+        }
+        {
+            std::atomic<bool> cancel{true};
+            DecodeOptions opt = FrameOpt(path, DecodeQuality::Detail, 3);
+            opt.cancel = &cancel;
+            const DecodeOutcome out = decodeFile(opt);
+            h.Check(!out.ok && out.error.code == ViewerError::Code::Unknown && out.error.message == L"已取消" &&
+                        NoPixels(out),
+                    "anim-apng/cancel-pre-cancelled-frame-3 -> cancelled-no-pixels", FrameSummary(out));
+        }
+    }
+    {
+        // 默认图不参与动画：可播放帧只有 3 帧；kDefaultImageFrame 返回海报静帧。
+        const std::wstring path = Fix(dir, L"anim_apng_nodefault.png");
+        const auto frame = [&](std::uint32_t index, DecodeQuality q = DecodeQuality::Detail, std::uint32_t tw = 0,
+                               std::uint32_t th = 0) { return decodeFile(FrameOpt(path, q, index, tw, th)); };
+        const DecodeOutcome f0 = frame(0);
+        h.Check(f0.ok && f0.frame.meta.width == 64 && f0.frame.meta.height == 48 && f0.frame.meta.format == ImageFormat::Png &&
+                    f0.frame.meta.animated && f0.frame.meta.frameCount == 3 && f0.frame.meta.frameIndex == 0 &&
+                    f0.frame.meta.frameDurationMs == 100 && !f0.frame.meta.hasAlpha,
+                "anim-apng-nodefault/frame-0-is-first-fdAT-frame-not-poster", FrameSummary(f0));
+        if (f0.ok) {
+            ExpectPx(h, f0.frame, 1, 1, {160, 160, 20, 255}, 0, "anim-apng-nodefault/frame-0/teal-full-canvas");
+            ExpectPx(h, f0.frame, 40, 30, {160, 160, 20, 255}, 0, "anim-apng-nodefault/frame-0/center-teal");
+        }
+        const DecodeOutcome f1 = frame(1);
+        h.Check(f1.ok && f1.frame.meta.frameIndex == 1 && f1.frame.meta.frameCount == 3 && f1.frame.meta.frameDurationMs == 100,
+                "anim-apng-nodefault/frame-1-meta", FrameSummary(f1));
+        if (f1.ok) {
+            ExpectPx(h, f1.frame, 20, 20, {30, 220, 240, 255}, 0, "anim-apng-nodefault/frame-1/yellow-rect");
+            ExpectPx(h, f1.frame, 0, 0, {160, 160, 20, 255}, 0, "anim-apng-nodefault/frame-1/teal-corner");
+            ExpectPx(h, f1.frame, 40, 20, {160, 160, 20, 255}, 0, "anim-apng-nodefault/frame-1/teal-right");
+        }
+        const DecodeOutcome f2 = frame(2);
+        h.Check(f2.ok && f2.frame.meta.frameIndex == 2 && f2.frame.meta.hasAlpha, "anim-apng-nodefault/frame-2-meta-hasAlpha",
+                FrameSummary(f2));
+        if (f2.ok) {
+            ExpectPx(h, f2.frame, 2, 2, {255, 255, 255, 255}, 0, "anim-apng-nodefault/frame-2/white-rect");
+            ExpectPx(h, f2.frame, 20, 20, {0, 0, 0, 0}, 0, "anim-apng-nodefault/frame-2/frame-1-disposed-to-transparent");
+            ExpectPx(h, f2.frame, 40, 20, {160, 160, 20, 255}, 0, "anim-apng-nodefault/frame-2/teal-persists");
+        }
+        {
+            const DecodeOutcome poster = frame(kDefaultImageFrame);
+            h.Check(poster.ok && poster.frame.meta.width == 64 && poster.frame.meta.height == 48 &&
+                        poster.frame.meta.frameIndex == kDefaultImageFrame && poster.frame.meta.frameDurationMs == 0 &&
+                        poster.frame.meta.animated && poster.frame.meta.frameCount == 3 && !poster.frame.meta.hasAlpha &&
+                        BufferMatchesMeta(poster),
+                    "anim-apng-nodefault/kDefaultImageFrame -> poster (magenta) with sentinel frameIndex",
+                    FrameSummary(poster) + " idx=" + std::to_string(poster.frame.meta.frameIndex));
+            if (poster.ok) {
+                ExpectPx(h, poster.frame, 1, 1, {200, 40, 200, 255}, 0, "anim-apng-nodefault/poster/magenta");
+                ExpectPx(h, poster.frame, 32, 24, {200, 40, 200, 255}, 0, "anim-apng-nodefault/poster/center-magenta");
+            }
+            const DecodeOutcome posterFit = decodeFile(FrameOpt(path, DecodeQuality::Fit, kDefaultImageFrame, 32, 32));
+            h.Check(posterFit.ok && posterFit.frame.meta.width == 32 && posterFit.frame.meta.height == 24 &&
+                        posterFit.frame.quality == DecodeQuality::Fit && posterFit.frame.meta.frameIndex == kDefaultImageFrame &&
+                        BufferMatchesMeta(posterFit),
+                    "anim-apng-nodefault/poster-fit-32x32 -> 32x24", FrameSummary(posterFit));
+            if (posterFit.ok) ExpectPx(h, posterFit.frame, 2, 2, {200, 40, 200, 255}, 6, "anim-apng-nodefault/poster-fit/magenta");
+        }
+        {
+            const DecodeOutcome bad = frame(3);
+            h.Check(!bad.ok && bad.error.code == ViewerError::Code::DecodeFailed && NoPixels(bad) && !bad.error.message.empty(),
+                    "anim-apng-nodefault/frameIndex-3 -> DecodeFailed (default image is not a playable frame)", FrameSummary(bad));
+        }
+    }
+    {
+        // RGB 颜色类型 APNG
+        const DecodeOutcome f0 = decodeFile(FrameOpt(Fix(dir, L"anim_apng_rgb.png"), DecodeQuality::Detail, 0));
+        h.Check(f0.ok && f0.frame.meta.width == 64 && f0.frame.meta.height == 48 && f0.frame.meta.animated &&
+                    f0.frame.meta.frameCount == 2 && f0.frame.meta.frameDurationMs == 30 && !f0.frame.meta.hasAlpha,
+                "anim-apng-rgb/frame-0-meta", FrameSummary(f0));
+        if (f0.ok) ExpectPx(h, f0.frame, 40, 20, {40, 40, 220, 255}, 0, "anim-apng-rgb/frame-0/red");
+        const DecodeOutcome f1 = decodeFile(FrameOpt(Fix(dir, L"anim_apng_rgb.png"), DecodeQuality::Detail, 1));
+        h.Check(f1.ok && f1.frame.meta.animated && f1.frame.meta.frameIndex == 1 && f1.frame.meta.frameDurationMs == 70 &&
+                    !f1.frame.meta.hasAlpha && BufferMatchesMeta(f1),
+                "anim-apng-rgb/frame-1-meta", FrameSummary(f1));
+        if (f1.ok) {
+            ExpectPx(h, f1.frame, 40, 20, {70, 180, 40, 255}, 0, "anim-apng-rgb/frame-1/green-rect");
+            ExpectPx(h, f1.frame, 16, 12, {70, 180, 40, 255}, 0, "anim-apng-rgb/frame-1/green-rect-top-left");
+            ExpectPx(h, f1.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-apng-rgb/frame-1/red-outside");
+            ExpectPx(h, f1.frame, 15, 11, {40, 40, 220, 255}, 0, "anim-apng-rgb/frame-1/red-outside-adjacent");
+        }
+        const DecodeOutcome fit = decodeFile(FrameOpt(Fix(dir, L"anim_apng_rgb.png"), DecodeQuality::Fit, 1, 32, 32));
+        h.Check(fit.ok && fit.frame.meta.width == 32 && fit.frame.meta.height == 24 && fit.frame.meta.frameIndex == 1 &&
+                    fit.frame.quality == DecodeQuality::Fit && BufferMatchesMeta(fit),
+                "anim-apng-rgb/fit-32x32-frame-1 -> 32x24", FrameSummary(fit));
+        if (fit.ok) {
+            ExpectPx(h, fit.frame, 20, 10, {70, 180, 40, 255}, 10, "anim-apng-rgb/fit/green-rect-scaled");
+            ExpectPx(h, fit.frame, 1, 1, {40, 40, 220, 255}, 10, "anim-apng-rgb/fit/red-corner-scaled");
+        }
+    }
+    {
+        // 索引色 + tRNS APNG：独立帧 PNG 必须复制 PLTE 与 tRNS（否则透明洞会变黑/不透明）。
+        const std::wstring path = Fix(dir, L"anim_apng_indexed.png");
+        const DecodeOutcome f0 = decodeFile(FrameOpt(path, DecodeQuality::Detail, 0));
+        h.Check(f0.ok && f0.frame.meta.animated && f0.frame.meta.frameCount == 3 && !f0.frame.meta.hasAlpha &&
+                    BufferMatchesMeta(f0),
+                "anim-apng-indexed/frame-0-meta", FrameSummary(f0));
+        if (f0.ok) ExpectPx(h, f0.frame, 40, 20, {40, 40, 220, 255}, 0, "anim-apng-indexed/frame-0/red");
+        const DecodeOutcome f1 = decodeFile(FrameOpt(path, DecodeQuality::Detail, 1));
+        h.Check(f1.ok && f1.frame.meta.frameIndex == 1 && f1.frame.meta.frameDurationMs == 50 && !f1.frame.meta.hasAlpha &&
+                    BufferMatchesMeta(f1),
+                "anim-apng-indexed/frame-1-meta", FrameSummary(f1));
+        if (f1.ok) {
+            ExpectPx(h, f1.frame, 17, 13, {40, 40, 220, 255}, 0, "anim-apng-indexed/frame-1/tRNS-hole-shows-red (PLTE/tRNS kept)");
+            ExpectPx(h, f1.frame, 40, 20, {70, 180, 40, 255}, 0, "anim-apng-indexed/frame-1/green-rect");
+            ExpectPx(h, f1.frame, 0, 0, {40, 40, 220, 255}, 0, "anim-apng-indexed/frame-1/red-corner");
+        }
+        const DecodeOutcome f2 = decodeFile(FrameOpt(path, DecodeQuality::Detail, 2));
+        h.Check(f2.ok && f2.frame.meta.frameIndex == 2 && f2.frame.meta.frameDurationMs == 150 && !f2.frame.meta.hasAlpha,
+                "anim-apng-indexed/frame-2-meta", FrameSummary(f2));
+        if (f2.ok) {
+            ExpectPx(h, f2.frame, 40, 30, {210, 70, 40, 255}, 0, "anim-apng-indexed/frame-2/blue-rect");
+            ExpectPx(h, f2.frame, 17, 13, {40, 40, 220, 255}, 0, "anim-apng-indexed/frame-2/red-hole-persists");
+            ExpectPx(h, f2.frame, 20, 14, {40, 40, 220, 255}, 0, "anim-apng-indexed/frame-2/red-inside-hole");
+        }
+    }
+}
+
+void TestAnimationErrors(Harness& h, const std::wstring& dir) {
+    std::cout << "\n== M4 animation errors: truncated/broken containers ==\n";
+    for (const wchar_t* name : {L"truncated_anim_gif.gif", L"truncated_anim_webp.webp", L"truncated_anim_apng.png",
+                                L"bad_apng_frames.png", L"bad_webp_noanim.webp"}) {
+        const DecodeOutcome o = decodeFile(FrameOpt(Fix(dir, name), DecodeQuality::Detail, 0));
+        h.Check(!o.ok && (o.error.code == ViewerError::Code::DecodeFailed ||
+                          o.error.code == ViewerError::Code::UnsupportedFormat) &&
+                    NoPixels(o) && !o.error.message.empty() && !o.error.title.empty(),
+                std::string("m4-anim-errors/") + Narrow(name) + " -> error-no-pixels", FrameSummary(o));
+        const DecodeOutcome o2 = decodeFile(FrameOpt(Fix(dir, name), DecodeQuality::Fit, kDefaultImageFrame));
+        h.Check(!o2.ok && NoPixels(o2), std::string("m4-anim-errors/") + Narrow(name) + " kDefaultImageFrame -> error-no-pixels",
+                FrameSummary(o2));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -834,6 +1692,13 @@ int main() {
     TestBigImages(h, fixtures);
     TestFitDetail(h, fixtures);
     TestErrors(h, fixtures);
+    TestStaticFormats(h, fixtures);
+    TestStaticErrors(h, fixtures);
+    TestAnimationProbe(h, fixtures);
+    TestGifAnimation(h, fixtures);
+    TestWebpAnimation(h, fixtures);
+    TestApngAnimation(h, fixtures);
+    TestAnimationErrors(h, fixtures);
 
     CoUninitialize();
 

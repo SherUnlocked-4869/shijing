@@ -1,0 +1,4 @@
+#pragma once
+
+// 由 CMake configure_file 生成；宽字面量避免源码页/argv 编码问题。
+inline constexpr wchar_t kCacheTestWorkRoot[] = LR"CACHEWORK(@CACHE_TEST_WORK_ROOT@)CACHEWORK";

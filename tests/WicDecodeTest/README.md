@@ -3,6 +3,13 @@
 独立 CMake 控制台工程，**直接编译**生产实现 `src/Shijing.App/Imaging/WicDecoder.cpp` 与 `test_main.cpp`，
 不复制解码逻辑、不依赖 App 的 WinRT 预编译头（`WicDecoder.cpp` 用 `__has_include("pch.h")` 兼容两种构建）。
 
+> M4 起 GIF / 动画 WebP / APNG 的容器解析、逐帧合成与静图解码都在 **同一个 `WicDecoder.cpp`** 中实现
+> （公开接口与内部解析结构声明在 `Imaging/AnimationDecoder.h`，由 `WicDecoder.h` 自动包含）。
+> 这样 App 工程以 `**\*.cpp` 自动纳入源码时不需要新增任何需要单独配置 PCH 的 `.cpp`：
+> `WicDecoder.cpp` 在 `Shijing.App.vcxproj` 中已设置 `PrecompiledHeader=NotUsing`。
+> （注意：带 `#if __has_include("pch.h")` 保护的首个 include 在 `/Yu` 强制 PCH 下会被跳过而报 C1020，
+> 所以新 `.cpp` 不能只靠该宏保护，除非工程把它设为 NotUsing。）
+
 ## 构建与运行
 
 推荐（本机已验证可用）：
@@ -34,7 +41,7 @@ out\wic-agent\bin\Debug\WicDecodeTest.exe tests\fixtures
 
 依赖：VS 2022 Build Tools（MSVC 14.44，Windows SDK 10.0.26100）、CMake >= 3.20。链接 `windowscodecs`、`ole32`、`shell32`。
 
-## 测试覆盖（`test_main.cpp`，共 214 项运行期检查，不使用 assert）
+## 测试覆盖（`test_main.cpp`，共 506 项运行期检查：原有 214 项 + M4 新增 292 项，不使用 assert）
 
 - **probeFormat**：19 个样本按内容判定 JPEG/PNG/BMP/GIF/TIFF/ICO/WebP/AVIF/HEIF/Other，缺失路径 → Unknown+NotFound，目录 → Unknown+AccessDenied。
 - **readMetadata**：`orient_6.jpg` 返回方向 6、转正后 640x480；8 个 `orient_png_*.png` 的 eXIf 方向；alpha/tRNS/无 alpha；`fake_ext_png.jpg` 判为 PNG；错误路径。
@@ -49,9 +56,38 @@ out\wic-agent\bin\Debug\WicDecodeTest.exe tests\fixtures
 - **错误/取消**：`IMG_11.jpg`（Fit/Detail/小目标）与 `truncated.png` → DecodeFailed 且无像素；文本 → UnsupportedFormat/DecodeFailed；缺失 → NotFound；目录 → AccessDenied；运行期创建的空文件 → DecodeFailed；预置 cancel → ok=false、code=Unknown、message=“已取消”、无像素；cancel=nullptr 正常。
 - 成功路径检查 `decodeMs > 0`、`headerMs > 0`、`decodeMs >= headerMs`。
 
+## M4 多格式静图 + 动画（新增 292 项检查）
+
+- **静图多格式**（按内容嗅探）：BMP 32x24 纯色/无 alpha/Fit；静态 GIF 32x24 背景+矩形；TIFF 32x24 同像素；
+  ICO 32x32 透明角/半透明环/蓝圆黄心与预乘不变量；WebP 无损 48x32 精确像素；alpha.webp 透明/半透明/不透明块与 Fit 预乘；
+  AVIF 48x32 近似颜色；HEIC 64x48（系统 HEIF 解码器可用时校验颜色，否则要求 UnsupportedFormat 且无像素）；
+  `sniff_heic.bin` 头文件 → 清晰错误不崩溃；TIFF/WebP 的 EXIF Orientation=6 转正后左红右绿（Detail 与 Fit）。
+- **非动画守卫**：多页 TIFF（2 页）probeAnimation → frameCount=1/isAnimated=false，frameIndex=1 → DecodeFailed。
+- **静图截断/坏块**：truncated.{bmp,tiff,ico,webp,avif,heic} → DecodeFailed（avif/heic 缺系统解码器时允许 UnsupportedFormat）、无像素；
+  非动画格式的越界 frameIndex（1）→ DecodeFailed 且无像素；静图 `kDefaultImageFrame` 等价 frame 0。
+- **probeAnimation**：anim_gif（4 帧/loop 总播放 2 次/时长 100,50,150,20/总 320ms）；
+  anim_webp（5 帧/loop 总播放 3 次/时长 100,50,150,20,30/总 350ms）；
+  APNG 四变体（默认图参与 4 帧 num_plays=3；默认图不参与 3 帧无限循环且 defaultImageParticipates=false；
+  RGB 2 帧；索引色+tRNS 3 帧）；静图（10 种）→ isAnimated=false/frameCount=1/loop=0/时长 0/画布尺寸正确；
+  缺失路径 NotFound、目录 AccessDenied、坏块与截断 → frameCount=0 + DecodeFailed；readMetadata 的 animated/frameCount/frameDurationMs 字段。
+- **GIF 逐帧合成**（anim_gif.gif）：4 帧 × 元数据（frameIndex/时长/animated/frameCount/hasAlpha）+ 子矩形与透明洞
+  + disposal 2 清为透明 + disposal 3 恢复上一画面（帧 2 的蓝在帧 3 撤销）+ 预乘不变量；kDefaultImageFrame == frame 0；
+  越界帧 4/5/999 → DecodeFailed；Fit 32x32 → 32x24 保留 frameIndex=2 且先合成后缩放；Detail 预算 300 → Fit+limitedPreview、禁止受限 → TooLarge；预取消。
+- **WebP 逐帧合成**（anim_webp.webp）：5 帧元数据；alpha blend（半透明绿叠红 ≈ 预乘 (55,110,130)）；
+  不混合替换（半透明蓝保持 (105,35,20,128)）；dispose-to-background（帧 3 矩形在帧 4 变透明）；逐帧预乘不变量；
+  kDefaultImageFrame == frame 0；越界帧；Fit 32x32 保留 frameIndex=3；预算 300 降级；预取消。
+- **APNG 逐帧合成**（anim_apng.png）：4 帧元数据；OVER 混合、BACKGROUND 处置、PREVIOUS 恢复、SOURCE 替换；
+  kDefaultImageFrame == frame 0；越界帧；Fit 与预算降级；预取消。
+  **默认图不参与**（anim_apng_nodefault.png）：frameIndex 0 是首个 fdAT 帧（青绿）而非默认海报；
+  kDefaultImageFrame 返回品红海报（frameIndex=哨兵、frameDurationMs=0），Fit 32x32 也走海报静帧路径；frameIndex=3 越界。
+  **RGB**（anim_apng_rgb.png）：2 帧颜色/时长 30/70、Fit 缩放。**索引色+tRNS**（anim_apng_indexed.png）：
+  透明洞透出红底（证明 `PLTE`/`tRNS` 被复制进独立帧 PNG）、3 帧蓝/绿/红与无 alpha。
+- **动画坏块/截断**：truncated_anim_{gif,webp,apng}、bad_apng_frames.png（acTL 帧数不一致）、bad_webp_noanim.webp（缺 ANIM）
+  → DecodeFailed/无像素；probeAnimation frameCount=0 + DecodeFailed。
+
 ## 文件
 
-- `CMakeLists.txt`：独立工程，编译 `test_main.cpp` + 生产 `WicDecoder.cpp`。
+- `CMakeLists.txt`：独立工程，编译 `test_main.cpp` + 生产 `WicDecoder.cpp`（单个翻译单元，已含动画解析/合成）。
 - `test_main.cpp`：测试主体（`Harness::Check` 打印每项 PASS/FAIL，失败返回非零）。
 - `run_tests.ps1`：配置、构建、运行脚本（含本机 MSBuild 环境去重处理）。
 - 测试样本在 `tests/fixtures/`，说明见 [`tests/fixtures/README.md`](../fixtures/README.md)。

@@ -3,6 +3,7 @@
 #include "Ui/Theme.h"
 
 #include <chrono>
+#include <atomic>
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
@@ -22,6 +23,41 @@ namespace shijing::ui {
 double steadyMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+namespace {
+std::atomic<std::uint64_t> g_processEntryTick{ 0 };
+std::atomic<std::uint64_t> g_windowActivatedTick{ 0 };
+} // namespace
+
+void markProcessEntry() {
+    std::uint64_t expected = 0;
+    const auto now = static_cast<std::uint64_t>(GetTickCount64());
+    g_processEntryTick.compare_exchange_strong(expected, now, std::memory_order_relaxed);
+}
+
+std::uint64_t processEntryTickMs() {
+    return g_processEntryTick.load(std::memory_order_relaxed);
+}
+
+std::uint64_t processUptimeMs() {
+    const std::uint64_t entry = g_processEntryTick.load(std::memory_order_relaxed);
+    if (entry == 0) return 0;
+    const std::uint64_t now = static_cast<std::uint64_t>(GetTickCount64());
+    return now >= entry ? now - entry : 0;
+}
+
+void markWindowActivated() {
+    std::uint64_t expected = 0;
+    const auto now = static_cast<std::uint64_t>(GetTickCount64());
+    g_windowActivatedTick.compare_exchange_strong(expected, now, std::memory_order_relaxed);
+}
+
+double processToWindowActivatedMs() {
+    const std::uint64_t entry = g_processEntryTick.load(std::memory_order_relaxed);
+    const std::uint64_t activated = g_windowActivatedTick.load(std::memory_order_relaxed);
+    if (entry == 0 || activated == 0 || activated < entry) return -1.0;
+    return static_cast<double>(activated - entry);
 }
 
 void debugLog(const std::wstring& message) {
@@ -163,6 +199,11 @@ void setAutomationName(const FrameworkElement& element, const std::wstring& name
     AutomationProperties::SetName(element, hstring(name));
 }
 
+void setAutomationHelp(const FrameworkElement& element, const std::wstring& help) {
+    if (help.empty()) return;
+    AutomationProperties::SetHelpText(element, hstring(help));
+}
+
 void setToolTip(const DependencyObject& element, const std::wstring& tip) {
     if (tip.empty()) return;
     ToolTipService::SetToolTip(element, box_value(hstring(tip)));
@@ -186,6 +227,8 @@ Button makeIconButton(const wchar_t* glyph, const wchar_t* automationName, const
     setRole(b, L"bg:transparent|fg:primary");
     setAutomationName(b, automationName);
     setToolTip(b, tooltip);
+    b.UseSystemFocusVisuals(true);
+    AutomationProperties::SetHelpText(b, hstring(tooltip && tooltip[0] ? tooltip : automationName));
     return b;
 }
 
@@ -213,6 +256,8 @@ Button makeTextButton(const wchar_t* glyph, const wchar_t* text, const wchar_t* 
     setRole(b, L"bg:transparent|fg:primary");
     setAutomationName(b, automationName);
     setToolTip(b, tooltip);
+    b.UseSystemFocusVisuals(true);
+    AutomationProperties::SetHelpText(b, hstring(tooltip && tooltip[0] ? tooltip : automationName));
     return b;
 }
 

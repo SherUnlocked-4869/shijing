@@ -104,7 +104,7 @@ void ThumbnailStrip::updateExtent() {
 
 ThumbnailStrip::Cell ThumbnailStrip::makeCell() {
     Cell cell;
-    cell.border = Border{};
+    cell.border = Button{};
     cell.border.Width(kCellW);
     cell.border.Height(kCellH);
     cell.border.CornerRadius(CornerRadius{ 7, 7, 7, 7 });
@@ -112,6 +112,9 @@ ThumbnailStrip::Cell ThumbnailStrip::makeCell() {
     cell.border.Background(makeBrush(palette_.subtle));
     cell.border.BorderBrush(makeBrush(withAlpha(palette_.accent, 0)));
     cell.border.Padding(Thickness{ 2, 2, 2, 2 });
+    cell.border.HorizontalContentAlignment(HorizontalAlignment::Center);
+    cell.border.VerticalContentAlignment(VerticalAlignment::Center);
+    cell.border.UseSystemFocusVisuals(true);
     cell.border.HorizontalAlignment(HorizontalAlignment::Left);
     cell.border.VerticalAlignment(VerticalAlignment::Top);
 
@@ -132,10 +135,10 @@ ThumbnailStrip::Cell ThumbnailStrip::makeCell() {
     cell.image.HorizontalAlignment(HorizontalAlignment::Center);
     cell.image.VerticalAlignment(VerticalAlignment::Center);
     inner.Children().Append(cell.image);
-    cell.border.Child(inner);
+    cell.border.Content(inner);
     cell.border.Tag(box_value(hstring(L"bg:subtle|bd:transparent")));
     cell.clickIndex = std::make_shared<int>(-1);
-    cell.border.PointerPressed([this, idx = cell.clickIndex](winrt::Windows::Foundation::IInspectable const&, PointerRoutedEventArgs const&) {
+    cell.border.Click([this, idx = cell.clickIndex](winrt::Windows::Foundation::IInspectable const&, RoutedEventArgs const&) {
         if (*idx >= 0 && onSelect_) onSelect_(*idx);
     });
     return cell;
@@ -147,7 +150,8 @@ void ThumbnailStrip::bindCell(Cell& cell, int index) {
     cell.image.Source(nullptr);
     const auto& entry = entries_[static_cast<std::size_t>(index)];
     ToolTipService::SetToolTip(cell.border, box_value(hstring(entry.name)));
-    Automation::AutomationProperties::SetName(cell.border, hstring(L"缩略图 " + std::to_wstring(index + 1) + L" " + entry.name));
+    Automation::AutomationProperties::SetName(cell.border, hstring(L"缩略图 " + std::to_wstring(index + 1) + L" / " + std::to_wstring(entries_.size()) + L"：" + entry.name));
+    Automation::AutomationProperties::SetHelpText(cell.border, hstring(L"按 Enter 或单击切换到这张图片"));
     if (cell.clickIndex) *cell.clickIndex = index;
     const std::uint64_t gen = ++nextGeneration_;
     cell.generation = gen;
@@ -206,6 +210,7 @@ void ThumbnailStrip::refreshCurrentStyles() {
         const bool active = cell.boundIndex == current_;
         cell.border.BorderBrush(makeBrush(active ? palette_.accent : withAlpha(palette_.accent, 0)));
         if (active) cell.border.BorderThickness(Thickness{ 2, 2, 2, 2 });
+        Automation::AutomationProperties::SetItemStatus(cell.border, hstring(active ? L"已选中" : L"未选中"));
     }
 }
 

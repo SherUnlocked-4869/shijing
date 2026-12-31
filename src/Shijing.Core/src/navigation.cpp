@@ -436,8 +436,9 @@ std::uint64_t nextChangeGen(std::uint64_t currentGen, const FileRevision& before
 }
 
 bool isSupportedImageExtension(const std::wstring& ext) {
-    const std::wstring token = normalizeExtensionToken(ext);
-    return token == L"jpg" || token == L"jpeg" || token == L"png";
+    // M4 多格式：所有可浏览/可解码的静图与动画容器扩展名都以 formatFromExtension 为准，
+    // 避免两份列表漂移。内容嗅探与扩展名无关：扩展名只用于目录枚举/导航过滤。
+    return formatFromExtension(ext) != ImageFormat::Unknown;
 }
 
 std::wstring fileExtensionLower(const std::wstring& name) {

@@ -5,6 +5,7 @@ using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
+using namespace winrt::Microsoft::UI::Xaml::Automation;
 using namespace winrt::Windows::Foundation;
 using namespace shijing::ui;
 
@@ -91,6 +92,8 @@ Button MainWindow::MakePrimaryButton(const wchar_t* glyph, const std::wstring& t
     b.Content(sp);
     setRole(b, L"bg:accent|fg:onaccent");
     setAutomationName(b, automationName);
+    b.UseSystemFocusVisuals(true);
+    AutomationProperties::SetHelpText(b, hstring(automationName));
     return b;
 }
 
@@ -276,6 +279,8 @@ void MainWindow::BuildTopBar() {
         b.Content(sp);
         setAutomationName(b, name);
         setToolTip(b, name);
+        b.UseSystemFocusVisuals(true);
+        AutomationProperties::SetHelpText(b, hstring(name));
         return b;
     };
     modeSingleBtn_ = makeMode(kGlyphPhoto, L"单图", L"单图视图", modeSingleText_);
@@ -445,6 +450,10 @@ void MainWindow::BuildBottomBar() {
     right.Orientation(Orientation::Horizontal);
     right.Spacing(2);
     right.VerticalAlignment(VerticalAlignment::Center);
+    playPauseBtn_ = makeIconButton(L"\uE768", L"播放动画", L"播放动画 (Space)", 34, 15);
+    playPauseBtn_.Visibility(Visibility::Collapsed);
+    playPauseBtn_.Click([this](auto&&, auto&&) { ToggleAnimationPlayback(); });
+    right.Children().Append(playPauseBtn_);
     infoBtn_ = makeIconButton(kGlyphInfo, L"图片信息", L"图片信息 (I)", 34, 15);
     infoBtn_.Click([this](auto&&, auto&&) { ToggleInfo(); });
     fullscreenBtn_ = makeIconButton(kGlyphFullscreen, L"全屏", L"全屏 (F11)", 34, 15);
@@ -485,6 +494,10 @@ void MainWindow::BuildQuickBar() {
     bar.Children().Append(quickPrevBtn_);
     bar.Children().Append(quickIndexLabel_);
     bar.Children().Append(quickNextBtn_);
+    quickPlayPauseBtn_ = makeIconButton(L"\uE768", L"播放动画", L"播放动画 (Space)", 34, 15);
+    quickPlayPauseBtn_.Visibility(Visibility::Collapsed);
+    quickPlayPauseBtn_.Click([this](auto&&, auto&&) { ToggleAnimationPlayback(); });
+    bar.Children().Append(quickPlayPauseBtn_);
     auto sep1 = makeDivider(false); sep1.Height(20); sep1.Margin(Thickness{ 5, 0, 5, 0 }); bar.Children().Append(sep1);
 
     quickZoomOutBtn_ = makeIconButton(kGlyphZoomOut, L"缩小", L"缩小 (-)", 34, 15);
@@ -817,12 +830,17 @@ void MainWindow::ApplyThemeToUi() {
                      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
         systemDark = (value == 0);
     }
+    const bool systemHc = SystemHighContrastOn();
+    highContrastActive_ = systemHc || highContrastSim_;
     themeDark_ = (themeSetting_ == L"dark") || (themeSetting_ == L"system" && systemDark);
-    palette_ = paletteFor(themeDark_);
+    // 高对比度优先于自定义 light/dark：真实系统高对比度用系统颜色；测试模拟用固定黑底高对比配色。
+    palette_ = highContrastActive_ ? highContrastPalette(systemHc) : paletteFor(themeDark_);
     if (root_) {
         applyThemeToTree(root_, palette_);
         // 主操作按钮文字与图标需显式重新着色。
         if (brandMark_) applyRoleToElement(brandMark_, L"bg:accent", palette_);
+        grid_.setPalette(palette_);
+        strip_.setPalette(palette_);
     }
     // 系统标题栏按钮跟随主题。
     try {
@@ -850,6 +868,8 @@ void MainWindow::ApplyThemeToUi() {
 void MainWindow::ApplyResponsiveLayout(double widthDip) {
     debugLog(L"ApplyResponsiveLayout " + std::to_wstring(widthDip));
     if (!root_) return;
+    const bool compact = widthDip <= 525.0;
+    compactLayout_ = compact;
     const bool showDims = widthDip > 800.0;
     if (dimsLabel_) dimsLabel_.Visibility(showDims ? Visibility::Visible : Visibility::Collapsed);
     const bool wideMode = widthDip > 660.0;
@@ -858,6 +878,13 @@ void MainWindow::ApplyResponsiveLayout(double widthDip) {
     const bool showFolder = widthDip > 760.0;
     if (folderLabel_) folderLabel_.Visibility(showFolder ? Visibility::Visible : Visibility::Collapsed);
     if (titleDivider_) titleDivider_.Visibility(showFolder ? Visibility::Visible : Visibility::Collapsed);
+    // ≤525 DIP 紧凑布局：保留侧栏切换、模式切换、翻图、倍率与“更多”；次要操作收进更多菜单。
+    if (favoriteBtn_) favoriteBtn_.Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
+    if (infoBtn_) infoBtn_.Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
+    if (fullscreenBtn_) fullscreenBtn_.Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
+    if (moreBtn_) moreBtn_.Visibility(Visibility::Visible);
+    if (modeToggle_) modeToggle_.Visibility(QuickLook() ? Visibility::Collapsed : Visibility::Visible);
+    if (sidebarToggleBtn_) sidebarToggleBtn_.Visibility(QuickLook() ? Visibility::Collapsed : Visibility::Visible);
     UpdateSidebarLayout();
     debugLog(L"ApplyResponsiveLayout done");
 }
@@ -975,8 +1002,10 @@ void MainWindow::ScheduleQuickBarHide() {
 
 void MainWindow::UpdateInfoPanel() {
     if (!infoPanel_) return;
-    const shijing::FileEntry* e = DisplayedEntry();
-    if (!e && !QuickLook()) e = SelectedEntry();
+    // 网格模式跟随 gridFocus_（不读文件、不阻塞 UI）；单图/快看模式显示呈现项。
+    const bool gridInfo = gridMode_ && gridFocus_ >= 0 && gridFocus_ < static_cast<int>(entries_.size());
+    const shijing::FileEntry* e = gridInfo ? &entries_[static_cast<std::size_t>(gridFocus_)] : DisplayedEntry();
+    if (!e && !QuickLook() && !gridInfo) e = SelectedEntry();
     if (!e) {
         infoName_.Text(L"—");
         infoDims_.Text(L"—");
@@ -992,11 +1021,29 @@ void MainWindow::UpdateInfoPanel() {
     infoFolder_.Text(hstring(currentDir_.empty() ? directoryOf(e->path) : currentDir_));
     infoSize_.Text(hstring(formatFileSize(e->revision.size)));
     infoModified_.Text(hstring(formatTime(e->revision.modifiedMs)));
-    int shownIndex = presentedIsError_ ? selectedIndex_ : (presentedIndex_ >= 0 ? presentedIndex_ : selectedIndex_);
+    int shownIndex = gridInfo ? gridFocus_ : (presentedIsError_ ? selectedIndex_ : (presentedIndex_ >= 0 ? presentedIndex_ : selectedIndex_));
     if (shownIndex >= 0 && !entries_.empty()) {
         infoIndex_.Text(hstring(std::to_wstring(shownIndex + 1) + L" / " + std::to_wstring(entries_.size())));
     } else {
         infoIndex_.Text(L"—");
+    }
+    if (gridInfo) {
+        // 网格项基础信息来自枚举 entry；尺寸只在呈现项恰为该网格焦点且已有帧元数据时显示，否则“—”。
+        infoFormat_.Text(hstring(formatDisplayName(e->format)));
+        if (hasCurrentFrame_ && renderer_.hasFrame() && presentedIndex_ == gridFocus_) {
+            const auto& m = renderer_.frame().meta;
+            infoDims_.Text(hstring(std::to_wstring(m.sourceWidth) + L" × " + std::to_wstring(m.sourceHeight)));
+            std::wstring fmt = formatDisplayName(m.format);
+            fmt += L" · 方向 ";
+            fmt += std::to_wstring(m.orientation);
+            if (m.hasAlpha) fmt += L" · 透明";
+            infoFormat_.Text(hstring(fmt));
+            infoQuality_.Text(L"网格浏览 · 已呈现");
+        } else {
+            infoDims_.Text(L"—");
+            infoQuality_.Text(L"网格浏览");
+        }
+        return;
     }
     if (hasCurrentFrame_ && renderer_.hasFrame()) {
         const auto& m = renderer_.frame().meta;
@@ -1005,6 +1052,7 @@ void MainWindow::UpdateInfoPanel() {
         fmt += L" · 方向 ";
         fmt += std::to_wstring(m.orientation);
         if (m.hasAlpha) fmt += L" · 透明";
+        if (animated_ && animationLoaded_) fmt += L" · 动画 " + std::to_wstring(animInfo_.frameCount) + L" 帧";
         infoFormat_.Text(hstring(fmt));
         std::wstring quality;
         if (rendererFailed_) quality = L"兼容显示（XAML Writeable 路径）";
