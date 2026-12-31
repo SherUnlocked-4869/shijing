@@ -1,5 +1,7 @@
 # 拾景 · Windows 11 本地图片查看器
 
+> 仓库：<https://github.com/SherUnlocked-4869/shijing> · 第二轮开发接手请先读 [docs/HANDOFF.md](docs/HANDOFF.md)。
+
 拾景是一个原生 Windows 11 本地图片查看器：照片占据主区域，打开即看，方向键连续翻图，滚轮以指针为锚点缩放，双击在适应与 100% 之间切换，透明区域以棋盘格或纯色显示。所有浏览与收藏都在本机完成，不上传图片，不修改原文件。
 
 当前仓库交付 **M0 + M1**（第一轮），并已实现 M2/M3 的一部分基础能力（收藏、最近访问、进度恢复、网格与缩略带、深浅色、设置、全屏、信息面板）。
@@ -154,4 +156,4 @@ docs/                           PROGRESS.md / PERF.md / screenshots/
 - **DPR 验证范围**：当前显示会话为 100% 缩放；150%/200% 与真实多显示器切换未实测，跨 DPI 数学由 Core T05 与画布物理尺寸计算覆盖。
 - **未纳入本轮**：WebP/AVIF/HEIF/GIF/APNG/BMP/ICO 的 V1.0 完整矩阵、动画播放、磁盘缩略图、资源管理器空格预览、A/B 对比、剪贴板、RAW/HDR/OCR 等后续版本能力。界面中不提供未实现的入口。
 
-完整交接项状态、失败/未验证明细与继续开发入口见 [docs/PROGRESS.md](docs/PROGRESS.md)。
+完整交接项状态、失败/未验证明细与继续开发入口见 [docs/PROGRESS.md](docs/PROGRESS.md)；第二轮接手文档见 [docs/HANDOFF.md](docs/HANDOFF.md)。
