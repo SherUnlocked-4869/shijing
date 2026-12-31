@@ -63,6 +63,10 @@
 .\tools\bench.ps1 -Scenario ColdOpen   -Samples 30  -Configuration Release
 .\tools\bench.ps1 -Scenario FastFlip   -Samples 30  -Configuration Release
 
+# Setup 安装包（NSIS，按当前用户安装，无需管理员/UAC；实机安装用）
+.\tools\build-setup.ps1 -Configuration Release -Version 0.1.0
+.\tests\setup-test.ps1
+
 # MSIX 打包（默认自签；管理员运行 msix-test 才能完成安装/升级/卸载）
 .\tools\package.ps1 -Configuration Release -Version 0.1.0.0
 .\tests\msix-test.ps1 -Configuration Release
@@ -71,6 +75,12 @@
 输出：`out\<Configuration>\x64\app\Shijing.App.exe`（自包含目录，可直接运行）。构建日志写入 `out\logs\build-<Configuration>.log`。
 
 > 本机环境说明：进程环境同时含有大小写重复的代理变量（`NO_PROXY`/`no_proxy` 等），会让 MSVC 的 `CL` 任务报 MSB6001。`build.ps1` 只在启动 MSBuild 的子 `cmd` 中清空这些变量副本；测试脚本通过去重后的子进程环境调用 CMake/MSBuild，不修改系统或用户环境。
+
+## 安装（Windows Setup · 实机安装推荐）
+
+直接双击 `out\setup\Shijing-Setup-0.1.0-x64.exe`（约 16.13 MB，SHA-256 `0A782816…803FC`）：按当前用户安装到 `%LOCALAPPDATA%\Programs\Shijing`，**无需管理员权限/UAC/证书信任**；自带 VC++ 运行库；创建开始菜单快捷方式与卸载项；可选桌面快捷方式；可选把拾景加入 JPG/PNG/GIF/WebP/AVIF/HEIF/BMP/TIFF/ICO 等图片的“打开方式”（不修改默认图片查看器）；卸载保留 `%LOCALAPPDATA%\Shijing` 下的收藏/历史/缩略图缓存。`tests\setup-test.ps1` 已实际验证静默安装→校验文件/注册表/快捷方式→启动已安装程序→静默卸载清理，**29/29 通过**。详细说明与静默参数见 [docs/INSTALLER.md](docs/INSTALLER.md)。
+
+MSIX 作为可选分发格式仍保留（`docs/MSIX.md`）；其实际安装需管理员信任证书，本会话未完成。
 
 ## 运行
 
@@ -127,7 +137,8 @@
 - **万张目录压测**：20 轮，外部首屏 P95 **537.2 ms**（目标 ≤1000 ms 达标；此前版本 851 ms）、应用内首帧 P95 190.0 ms；可见单元 35/池 50；原图只读抽样一致。
 - **性能（解锁桌面、150% DPI、Release）**：WarmSwitch P95 **5.354 ms**（≤50 ms 达标）、FastFlip P95 **6.199 ms** / 外部 162.5 ms（≤200 ms 达标）、ColdOpen 进程入口→首帧 P95 **282 ms**（≤500 ms 达标；外部自动化观测 548 ms 含进程加载前/60 ms 轮询）、真实 60Hz 滚轮 6 s 渲染提交 **59.05Hz**、空闲 PDH 私有工作集 **3.21 MiB**（私有提交 152.9 MiB 含 WinUI 运行时）。
 - **M5 专项**：设备丢失注入恢复 20/20、健壮性 13/13（存储不可用/坏库、多窗口旧历史、关闭历史保收藏进度）、大图预算 22/22（20000×20000 → Detail 5792² `limitedPreview=1`，峰值 WS 581 MiB）、perf-extra 9/9。
-- **MSIX**：打包/签名/清单/内容/VC++ 运行库/`-SkipSign`/未打包冒烟 11 项通过；实际安装/文件激活/升级/卸载因当前会话非管理员（`0x800B0109`，需 LocalMachine 信任）未完成，管理员验收命令见 [docs/MSIX.md](docs/MSIX.md)。
+- **Setup 安装包**：`out\setup\Shijing-Setup-0.1.0-x64.exe`（16.13 MB，SHA256 `0A782816…803FC`），按当前用户安装、无需管理员/UAC；`tests\setup-test.ps1` 静默安装→校验→启动已安装程序→静默卸载 **29/29 通过**；说明见 [docs/INSTALLER.md](docs/INSTALLER.md)。
+- **MSIX**：打包/签名/清单/内容/VC++ 运行库/`-SkipSign`/未打包冒烟 11 项通过；实际安装/文件激活/升级/卸载因当前会话非管理员（`0x800B0109`，需 LocalMachine 信任）未完成（可选格式，Setup EXE 已可实机安装），管理员验收命令见 [docs/MSIX.md](docs/MSIX.md)。
 
 详细证据与逐项状态见 [docs/PROGRESS.md](docs/PROGRESS.md)；性能口径与原始数据见 [docs/PERF.md](docs/PERF.md)；第二轮完整能力见 [docs/HANDOFF.md](docs/HANDOFF.md)。
 
@@ -157,8 +168,9 @@ tests/StorageTests/             存储测试（CMake）
 tests/CacheTests/               缓存/预算/空闲策略测试（CMake）
 tests/fixtures/                 回归样本（方向/透明/截断/多格式/动画，约 0.6 MB）
 tests/benchdata/                4000×3000 JPEG 基准图
-packaging/                      AppxManifest 模板、资产与说明
-tools/                          build/test/bench/ui-test/desktop-acceptance/stress/m5/large-image/perf-extra/package 等
+packaging/                      AppxManifest 模板、资产、NSIS Setup 脚本（installer/Shijing.nsi）与说明
+tools/                          build/test/bench/ui-test/desktop-acceptance/stress/m5/large-image/perf-extra/package/build-setup 等
+tests/setup-test.ps1            Setup 安装包的安装→启动→卸载自动验收
 docs/                           HANDOFF / PROGRESS / PERF / MSIX / THIRD_PARTY / screenshots
 ```
 

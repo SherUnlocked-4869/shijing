@@ -9,7 +9,8 @@
 - **第二轮已完成**：M2/M3 全部收尾（relink UI、收藏拖拽排序、侧栏宽度 168–320 持久化、离线恢复、监听故障注入、历史 UI、网格锚点精确恢复、≤525 DIP 紧凑布局、Ctrl+滚轮列宽、高对比度/Tab/焦点/读屏标签、信息面板跟随网格焦点、10000 张目录压测）；M4 全部（BMP/ICO/GIF/TIFF/WebP/AVIF/HEIF 静图、GIF/WebP/APNG 动画播放、512 MiB 磁盘缩略图缓存、64 MiB CPU 帧缓存、128 MiB 预读在途预算、128 MiB GPU Detail 预算/大图降级、空闲 30 秒裁剪）；M5 大部分（设备丢失注入恢复、存储不可用/坏库降级、多窗口旧历史不复活、关闭历史保留收藏进度、启动耗时埋点、打包/签名/文件激活代码/VC++ 运行库入包）。
 - **真实桌面高 DPI 修复**：补 `PerMonitorV2` 清单并修正 DIP→物理像素换算；当前 150% 缩放桌面实测 `CompositionScale=1.5`、画布 1472×867 物理像素；真实 OS 截屏 + 物理鼠标/键盘验收 12/12；T05/T06 适配并通过。
 - **验证结果**：Release 全量 5 套件通过（Core 1095、WIC 506、Storage 1650、Cache 789、UI 23 场景/249 项）；Debug 构建/测试通过（见 PROGRESS 最终记录）；真实桌面 12/12；设备丢失 20/20；M5 健壮性 13/13；大图 22/22；perf-extra 9/9；万张压测 20 轮外部首屏 P95 537.2ms（≤1000ms 达标）；WarmSwitch P95 5.354ms（≤50 达标）；FastFlip P95 6.199ms / 外部 162.5ms（≤200 达标）；ColdOpen 进程入口→首帧 P95 282ms（≤500 达标），外部自动化观测 P95 548ms（含进程加载前/自动化轮询）；真实 60Hz 滚轮 6s 应用渲染提交 59.05Hz；空闲 PDH 私有工作集 3.21 MiB（私有提交 152.9 MiB 含 WinUI 运行时）。
-- **唯一未闭环验收**：**MSIX 安装 → 文件激活 → 升级 0.1.0.1 → 卸载**（T16 管理员部分）。当前会话是 UAC 过滤后的非管理员令牌，`Add-AppxPackage` 自签包报 `0x800B0109`（AppX 部署服务只信任机器级存储；写 `LocalMachine\TrustedPeople` 被拒绝；开发者模式亦需管理员）。签名包已产出、静态/打包/清单/VC 运行库验证通过；**管理员运行 `tests\msix-test.ps1 -Configuration Release` 即可完成剩余验收**（脚本会加/删 `LocalMachine\TrustedPeople` 信任）。详见 [MSIX.md](MSIX.md)。
+- **实机安装交付（已完成）**：NSIS Setup 安装包 `out\setup\Shijing-Setup-0.1.0-x64.exe`（16.13 MB，SHA256 `0A782816…803FC`），按当前用户安装、无需管理员/UAC/证书信任，包含 VC++ 运行库、图标、开始菜单/卸载项、可选桌面快捷方式与“打开方式”注册（不改默认应用）；`tests\setup-test.ps1` 静默安装→校验→启动已安装程序→静默卸载 **29/29 通过**。重新构建见 `tools\build-setup.ps1`，说明见 [INSTALLER.md](INSTALLER.md)。
+- **可选未闭环验收**：**MSIX 安装 → 文件激活 → 升级 0.1.0.1 → 卸载**（T16 管理员部分）。当前会话是 UAC 过滤后的非管理员令牌，`Add-AppxPackage` 自签包报 `0x800B0109`（AppX 部署服务只信任机器级存储；写 `LocalMachine\TrustedPeople` 被拒绝；开发者模式亦需管理员）。签名包已产出、静态/打包/清单/VC 运行库验证通过；**管理员运行 `tests\msix-test.ps1 -Configuration Release` 即可完成剩余验收**（脚本会加/删 `LocalMachine\TrustedPeople` 信任）。详见 [MSIX.md](MSIX.md)。
 - **未验证/限制**：屏幕可见 60FPS 未用 DWM/ETW/录屏核对（只测应用渲染提交）；真实物理多显示器 100/150/200% 跨屏移动、触控板/触屏未测；HEIC/AVIF/WebP 依赖系统 WIC 编解码器（HEIC 需 HEIF/HEVC 扩展，未捆绑 libwebp/libavif/libheif）；AVIF/HEIF 多帧动画不支持（WIC 只暴露单帧，按静图）；20000×20000 大图为预算降级 5792² `limitedPreview`，未做分块/区域按需解码；动画大图/Detail 帧与高帧率未压测；真实 Narrator 与实际系统高对比度切换未人工复验；Debug UI 套件见最终记录。
 
 ## 1. 立即上手
@@ -210,8 +211,9 @@ cd shijing
 
 ## 9. 下一步任务（按建议优先级）
 
-### P0 · 管理员验收 MSIX
-- 在管理员 PowerShell：`cd <仓库根目录>; .\tests\msix-test.ps1 -Configuration Release`（失败可加 `-KeepOnFailure`）。验证安装、包身份下 AppLifecycle File/Launch 激活、窗口标题、`resources.pri` 打包态资源加载、0.1.0.1 升级、卸载、默认关联未变；若仍 `0x800B0109` 检查证书 EKU/信任根。完成后把结果补进 `docs/MSIX.md` 8.2/8.3 与 PROGRESS。
+### P0 · 实机安装与管理员验收
+- **Setup EXE 已完成并验证**：`out\setup\Shijing-Setup-0.1.0-x64.exe`（`tools\build-setup.ps1` 重建，`tests\setup-test.ps1` 29/29）；用户实机双击安装即可，无需管理员。
+- **MSIX（可选）管理员验收**：在管理员 PowerShell：`cd <仓库根目录>; .\tests\msix-test.ps1 -Configuration Release`（失败可加 `-KeepOnFailure`）。验证安装、包身份下 AppLifecycle File/Launch 激活、窗口标题、`resources.pri` 打包态资源加载、0.1.0.1 升级、卸载、默认关联未变；若仍 `0x800B0109` 检查证书 EKU/信任根。完成后把结果补进 `docs/MSIX.md` 8.2/8.3 与 PROGRESS。
 ### P1 · 真实设备/显示验收
 - 物理 60/120/144Hz 桌面用 DWM/ETW/录屏测屏幕可见帧率、帧间隔 P95、>33.3ms 帧数；真实多显示器 100/150/200% 跨屏、最小化/遮挡恢复；真实拖拽轨迹、触控板、触屏；真实 Narrator/系统高对比度切换。
 ### P2 · M4 深度
@@ -254,7 +256,8 @@ cd shijing
 - [x] 解锁桌面真实窗口、OS 截屏、物理滚轮/双击/拖动/方向键/G/0 验收（12/12）；150% DPI 实测。
 - [x] 重测性能并更新 PERF.md（WarmSwitch/FastFlip/ColdOpen/万张/空闲/交互/大图）。
 - [x] M2/M3/M4 完成并 UI 自动化回归（23 场景/249 项）；MSIX 打包/激活代码/清单完成。
-- [ ] 管理员运行 `tests\msix-test.ps1 -Configuration Release` 完成 T16 安装/激活/升级/卸载（当前环境阻塞）。
+- [x] Setup 安装包（`tools\build-setup.ps1` + `tests\setup-test.ps1` 29/29）可直接实机安装。
+- [ ] （可选）管理员运行 `tests\msix-test.ps1 -Configuration Release` 完成 MSIX T16 安装/激活/升级/卸载（当前环境阻塞）。
 - [ ] 真实物理多显示器跨 DPI、屏幕可见 60FPS（DWM/ETW/录屏）、触控板/触屏、Narrator/真实高对比度（环境/人工项）。
 - [x] 保持原图只读、性能目标口径与第 3 节不变量；提交并推送本轮代码与文档。
 
@@ -264,6 +267,7 @@ cd shijing
 - [PROGRESS.md](PROGRESS.md)：第二轮逐项状态、最终测试矩阵、专项结果、已知限制。
 - [PERF.md](PERF.md)：环境/口径、最终性能表、启动拆分、万张/空闲/交互/大图、未测量项。
 - [MSIX.md](MSIX.md)：清单、打包/签名流程、VC++ 运行库、管理员验收命令、非管理员阻塞记录、产物清理。
+- [INSTALLER.md](INSTALLER.md)：Windows Setup（NSIS）安装包产物、安装/静默参数、打开方式注册、卸载/数据保留、自动验收与重建。
 - [THIRD_PARTY.md](THIRD_PARTY.md)：NuGet/源码/系统 WIC/工具版本与分发条件。
 - [screenshots](screenshots)：应用内离屏合成截图 + 真实桌面 OS 截屏（`real-desktop-*.png`）。
 - 测试/样本：[tests/CoreTests](../tests/CoreTests)、[tests/WicDecodeTest](../tests/WicDecodeTest)、[tests/StorageTests](../tests/StorageTests)、[tests/CacheTests](../tests/CacheTests)、[tests/fixtures](../tests/fixtures)、[tests/benchdata](../tests/benchdata)。

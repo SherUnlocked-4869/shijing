@@ -88,4 +88,5 @@
 - **最终桌面验收**：12/12 通过；证据最新 `out\desktop\desktop-*.png`（已复制为 `docs\screenshots\real-desktop-*.png`）。
 - **专项复跑**：m5-device-loss 20/20、m5-resilience 13/13、large-image 22/22、perf-extra 9/9（日志见第 4 节）。
 - **MSIX 最终打包**：`tools/package.ps1 -Configuration Release -Version 0.1.0.0 -SkipBuild` 生成 24.86 MB 签名包（SHA256 `5BC4D2DA…3216E`，exe `6E6E1F41…EA2AC7`）；非管理员 `tests/msix-test.ps1` 11 pass / 0 fail / 1 skip（exit 2，`0x800B0109`，环境阻塞）；未安装残留，默认 `.png` 关联未变。管理员验收命令见 `docs/MSIX.md`。
-- **未闭环**：仅管理员权限下的 MSIX 安装/文件激活/升级/卸载（T16 管理员部分）；其余环境/人工项见 HANDOFF 第 0/9 节。
+- **Setup 安装包（实机安装交付）**：`tools/build-setup.ps1 -Configuration Release -Version 0.1.0 -SkipBuild` 生成 `out\setup\Shijing-Setup-0.1.0-x64.exe`（16,917,103 B / 16.13 MB，SHA256 `0A782816190DBFD484679BAB36F2E6BB50866BC05BCFB8183B20CF3C11F803FC`）；按当前用户安装（`%LOCALAPPDATA%\Programs\Shijing`），含 VC++ 运行库、图标、开始菜单/卸载项、可选桌面快捷方式与“打开方式”注册，不修改默认图片查看器。`tests/setup-test.ps1` 实测静默安装→校验→启动已安装程序（首帧/标题/网格）→静默卸载，**29 项全部通过**，无系统残留。详见 `docs/INSTALLER.md`。
+- **未闭环**：仅管理员权限下的 MSIX 安装/文件激活/升级/卸载（T16 管理员部分，可选；Setup EXE 已可直接实机安装）；其余环境/人工项见 HANDOFF 第 0/9 节。
