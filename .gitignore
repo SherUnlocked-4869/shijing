@@ -1,0 +1,7 @@
+out/
+obj/
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
